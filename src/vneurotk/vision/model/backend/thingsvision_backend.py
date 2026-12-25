@@ -36,36 +36,56 @@ class ThingsVisionBackend(BaseBackend):
         device: str | torch.device = "cpu",
         model_parameters: dict[str, Any] | None = None,
     ) -> None:
-        try:
-            from thingsvision import get_extractor  # noqa: F401  # ty: ignore[unresolved-import]
-        except ImportError as exc:
-            raise ImportError(
-                "thingsvision is required for ThingsVisionBackend. "
-                "Install it with: pip install 'vneurotk[thingsvision]'"
-            ) from exc
+        self._resolve_loader()
 
         super().__init__(device)
         self._tv_source = source
         self._model_parameters = model_parameters
         self._model_name: str = ""
         self._extractor = None
+        self._tv_model = None
         self._transform = None
+
+    @staticmethod
+    def _resolve_loader() -> tuple[str, Any]:
+        """Return ``("v2", get_extractor)`` or ``("v1", Model)``, else raise ImportError."""
+        try:
+            import thingsvision  # ty: ignore[unresolved-import]
+        except ImportError as exc:
+            raise ImportError(
+                "thingsvision is required for ThingsVisionBackend. "
+                "Install it with: pip install 'vneurotk[thingsvision]'"
+            ) from exc
+
+        get_extractor = getattr(thingsvision, "get_extractor", None)
+        if callable(get_extractor):
+            return "v2", get_extractor
+
+        try:
+            from thingsvision.model_class import Model  # ty: ignore[unresolved-import]
+        except ImportError as exc:
+            raise ImportError(
+                "thingsvision is required for ThingsVisionBackend. "
+                "Install it with: pip install 'vneurotk[thingsvision]'"
+            ) from exc
+        return "v1", Model
 
     # ------------------------------------------------------------------
     # BaseBackend interface
     # ------------------------------------------------------------------
 
     def load(self, model_name: str, pretrained: bool = True) -> None:
-        """Load a model via thingsvision.
+        """Load a model via thingsvision (supports both v2 ``get_extractor`` and v1 ``Model``).
 
         Parameters
         ----------
         model_name : str
-            Model name as accepted by ``thingsvision.get_extractor()``.
+            Model name as accepted by ``thingsvision.get_extractor()`` or
+            ``thingsvision.model_class.Model``.
         pretrained : bool
             Load pretrained weights.
         """
-        from thingsvision import get_extractor  # ty: ignore[unresolved-import]
+        api_version, loader = self._resolve_loader()
 
         logger.info(
             "Loading thingsvision model: {} (source={}, pretrained={})",
@@ -74,18 +94,37 @@ class ThingsVisionBackend(BaseBackend):
             pretrained,
         )
 
-        kwargs: dict[str, Any] = {
-            "model_name": model_name,
-            "source": self._tv_source,
-            "device": str(self.device),
-            "pretrained": pretrained,
-        }
-        if self._model_parameters is not None:
-            kwargs["model_parameters"] = self._model_parameters
-        self._extractor = get_extractor(**kwargs)
-        self.model = self._extractor.model
+        device_str = str(self.device)
+        if api_version == "v2":
+            kwargs: dict[str, Any] = {
+                "model_name": model_name,
+                "source": self._tv_source,
+                "device": device_str,
+                "pretrained": pretrained,
+            }
+            if self._model_parameters is not None:
+                kwargs["model_parameters"] = self._model_parameters
+            self._extractor = loader(**kwargs)
+            self.model = self._extractor.model
+            self._transform = self._extractor.get_transformations()
+        else:
+            if self._tv_source != "torchvision" or self._model_parameters is not None:
+                logger.warning(
+                    "Installed thingsvision 1.x Model API ignores source={!r} and model_parameters; "
+                    "upgrade to thingsvision>=2 for full source/parameter support.",
+                    self._tv_source,
+                )
+            self._tv_model = loader(
+                model_name=model_name,
+                pretrained=pretrained,
+                device=device_str,
+                backend="pt",
+            )
+            self.model = self._tv_model.model
+            self._transform = self._tv_model.get_transformations()
+
+        assert self.model is not None
         self.model.eval()
-        self._transform = self._extractor.get_transformations()
         self._model_name = model_name
         self._pretrained = pretrained
         logger.info("Loaded thingsvision model: {}", model_name)
