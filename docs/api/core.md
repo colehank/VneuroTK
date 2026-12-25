@@ -4,6 +4,14 @@ Joint data object and shared primitives.
 
 ## BaseData
 
+`BaseData` unifies neural data, stimulus/trial structure, metadata, and
+optional visual representations across `"continuous"`, `"epochs"`, and
+`"patterns"` modes. Common workflows include constructing recordings directly
+from MNE objects via `BaseData.from_mne`, configuring stimulus timing with
+`configure(..., unit="auto" | "seconds" | "samples", allow_overlap=True)`,
+subsetting with `select_trials` and `pick_channels`, and transforming layouts
+with `to_epochs`, `to_patterns`, and `average_by_stimulus`.
+
 ```{eval-rst}
 .. autoclass:: vneurotk.core.recording.BaseData
    :members:

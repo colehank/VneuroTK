@@ -4,6 +4,13 @@ DNN vision representation module.
 
 ## VisionData
 
+`VisionData` stores unique-stimulus representations keyed by `(model, module_name)`
+and aligns them to `output_order` on access. Use `filter(mask)` to return a
+filtered `VisualRepresentations` collection and `get_array(name, model=...)`
+(alias for `by_module`) to retrieve a single aligned array. Extraction methods
+accept optional `hook_transform` and `output_dtype` arguments for in-hook
+reductions and dtype conversion before transferring activations to NumPy.
+
 ```{eval-rst}
 .. autoclass:: vneurotk.vision.data.VisionData
    :members:

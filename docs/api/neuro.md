@@ -10,6 +10,10 @@ Neural-domain primitives for VneuroTK.
 ```
 ## TrialStructure
 
+`TrialStructure` stores per-trial intervals (`trial_starts`, `trial_ends`,
+`vision_onsets`) and `trial_stim_ids`, supporting overlapping continuous trials
+without requiring dense sample-level label or trial-ID arrays.
+
 ```{eval-rst}
 .. autoclass:: vneurotk.neuro.trial.TrialStructure
    :members:

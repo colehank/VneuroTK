@@ -244,7 +244,10 @@ def test_built_site_preserves_routes_and_renders_notebooks() -> None:
     for relative, target in CONTRACT["redirects"].items():
         redirect = (SITE / relative).read_text(encoding="utf-8")
         assert f"url={target}" in redirect
-    output_notebooks = {"usage/path", "usage/data", "usage/viz", "example_ipynb/viz"}
+    output_notebooks = {
+        *(f"usage/{stem}" for stem in USAGE_STEMS),
+        *(f"example_ipynb/{stem}" for stem in EXAMPLE_STEMS),
+    }
     for docname in (
         *(f"usage/{stem}" for stem in USAGE_STEMS),
         *(f"example_ipynb/{stem}" for stem in EXAMPLE_STEMS),

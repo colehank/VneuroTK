@@ -4,6 +4,13 @@ Path classes and data loaders for VneuroTK.
 
 ## Path Classes
 
+`EphysPath` is implemented in `vneurotk.io.ephys` and re-exported in both
+`vneurotk.io.path` and `vneurotk.io` for convenience and compatibility.
+
+```{eval-rst}
+.. autoclass:: vneurotk.io.path.BasePath
+   :members:
+```
 ```{eval-rst}
 .. autoclass:: vneurotk.io.path.EphysPath
    :members:

@@ -6,7 +6,7 @@
 ![CI](https://img.shields.io/github/actions/workflow/status/colehank/VneuroTK/ci.yml?branch=main&label=CI)
 [![Documentation](https://img.shields.io/github/actions/workflow/status/colehank/VneuroTK/docs.yml?branch=main&label=docs)](https://colehank.github.io/VneuroTK/)
 
-A Python toolkit for visual neuroscience.
+A Python toolkit for visual neuroscience, providing unified neural-data containers, compact HDF5 storage (schema v2) with native overlapping-trial support, MNE and research workflow helpers (`from_mne`, `select_trials`, `pick_channels`, `to_epochs`, `to_patterns`, `average_by_stimulus`), and a lazy DNN vision representation pipeline.
 
 > **Pre-alpha:** VneuroTK is under active development. Public APIs and the HDF5 schema may change before the first stable release. Pin versions and keep source data when using it in research workflows.
 
@@ -30,6 +30,7 @@ pip install "vneurotk[timm]"         # timm backend + shared vision stack
 pip install "vneurotk[thingsvision]" # thingsvision backend (Python 3.11–3.12)
 pip install "vneurotk[viz]"          # Matplotlib plots
 pip install "vneurotk[mne]"          # M/EEG and BIDS support
+pip install "vneurotk[notebook]"     # Jupyter notebook support
 ```
 
 See the [installation guide](https://colehank.github.io/VneuroTK/installation/) for all extras and source setup.

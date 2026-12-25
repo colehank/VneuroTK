@@ -35,7 +35,6 @@ Install the extra that matches the features or model backend you need:
 | `thingsvision` | `torch`, `transformers`, `numba`, `thingsvision` (Python 3.11–3.12) | thingsvision backend, including the shared vision stack |
 | `mne` | `mne`, `mne-bids` | M/EEG analysis and BIDS support |
 | `notebook` | `ipykernel`, `ipywidgets` | Jupyter notebooks |
-| `cebra` | `cebra`, `trialcebra` | CEBRA integration |
 
 For example:
 
@@ -46,7 +45,6 @@ uv add "vneurotk[timm]"         # timm + shared vision dependencies
 uv add "vneurotk[thingsvision]" # thingsvision + shared vision dependencies
 uv add "vneurotk[mne]"          # M/EEG analysis
 uv add "vneurotk[notebook]"     # Jupyter support
-uv add "vneurotk[cebra]"        # CEBRA support
 ```
 
 Multiple real extras can be installed together. For example, this installs M/EEG support, Jupyter, and recording visualization; it does not install DNN vision extraction:
