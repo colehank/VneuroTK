@@ -207,6 +207,33 @@ class TestBlockLevelSelectorArchPatterns:
         patterns.clear()
         assert len(BlockLevelSelector._ARCH_PATTERNS) > 0
 
+    def test_default_max_depth_is_none(self):
+        sel = BlockLevelSelector()
+        assert sel.max_depth is None
+
+    def test_explicit_max_depth_filters_depth(self):
+        modules = [
+            ModuleInfo(name="vision_model", module_type="Module", depth=1),
+            ModuleInfo(name="vision_model.encoder", module_type="Module", depth=2),
+            ModuleInfo(name="vision_model.encoder.layers", module_type="ModuleList", depth=3),
+            ModuleInfo(name="vision_model.encoder.layers.0", module_type="Layer", depth=4),
+        ]
+        sel_default = BlockLevelSelector()
+        assert sel_default.select(modules) == ["vision_model.encoder.layers.0"]
+
+        sel_capped = BlockLevelSelector(max_depth=2)
+        assert sel_capped.select(modules) == ["vision_model", "vision_model.encoder"]
+
+    def test_first_matching_architecture_wins(self):
+        modules = [
+            ModuleInfo(name="blocks.0", module_type="Block", depth=2),
+            ModuleInfo(name="blocks.1", module_type="Block", depth=2),
+            ModuleInfo(name="encoder.layer.0", module_type="Layer", depth=3),
+            ModuleInfo(name="layers.0", module_type="Layer", depth=2),
+        ]
+        sel = BlockLevelSelector()
+        assert sel.select(modules) == ["blocks.0", "blocks.1"]
+
 
 # ===========================================================================
 # TestTrialStimIds
@@ -470,6 +497,71 @@ class TestVisionModelMock:
         assert len(vrs_sub.meta) == 1
         assert len(vrs_full.meta) == 2
         np.testing.assert_array_equal(vrs_sub["0"].array, vrs_full["0"].array)
+
+    def test_tensor_to_numpy_handles_bfloat16(self):
+        from vneurotk.vision.model.base import _tensor_to_numpy
+
+        t = torch.tensor([1.0, -2.5, 3.0], dtype=torch.bfloat16)
+        arr = _tensor_to_numpy(t)
+        assert arr.dtype == np.float32
+        np.testing.assert_allclose(arr, [1.0, -2.5, 3.0])
+
+        arr_f16 = _tensor_to_numpy(t, output_dtype="float16")
+        assert arr_f16.dtype == np.float16
+        np.testing.assert_allclose(arr_f16, [1.0, -2.5, 3.0], rtol=1e-2)
+
+    def test_extract_for_modules_invalid_batch_size_raises(self):
+        ext = self._make_extractor()
+        images = {0: np.random.rand(4).astype(np.float32)}
+        with pytest.raises(ValueError, match="batch_size must be positive"):
+            ext.extract_for_modules(images, ["0"], batch_size=0)
+        with pytest.raises(ValueError, match="batch_size must be positive"):
+            ext.extract_for_modules(images, ["0"], batch_size=-2)
+
+    def test_extract_accepts_stimulus_set_and_lazy_h5_dict(self, tmp_path):
+        import h5py
+
+        from vneurotk.core.stimulus import StimulusSet
+        from vneurotk.io import LazyH5Dict
+
+        ext = self._make_extractor()
+        images = {0: np.ones(4, dtype=np.float32), 1: np.full(4, 2.0, dtype=np.float32)}
+        ss = StimulusSet(stim_ids=[0, 1], stimuli=images)
+        vrs_ss = ext.extract(ss, batch_size=2)
+        assert vrs_ss.n_stim == 2
+        assert list(vrs_ss.stim_ids) == [0, 1]
+
+        h5_path = tmp_path / "stim.h5"
+        with h5py.File(h5_path, "w") as f:
+            grp = f.create_group("stimuli_db")
+            for k, arr in images.items():
+                ds = grp.create_dataset(str(k), data=arr)
+                ds.attrs["key_type"] = "int"
+                ds.attrs["kind"] = "array"
+        lazy = LazyH5Dict(h5_path)
+        vrs_lazy = ext.extract(lazy, batch_size=1)
+        assert vrs_lazy.n_stim == 2
+        np.testing.assert_allclose(vrs_lazy["0"].array, vrs_ss["0"].array)
+
+    def test_hook_transform_and_output_dtype_float16(self):
+        ext = self._make_extractor()
+        images = {0: np.ones(4, dtype=np.float32), 1: np.full(4, 2.0, dtype=np.float32)}
+        seen_layers: list[str] = []
+
+        def double_mean(layer_name: str, act: torch.Tensor) -> torch.Tensor:
+            seen_layers.append(layer_name)
+            return act.mean(dim=-1, keepdim=True) * 2.0
+
+        vrs = ext.extract_for_modules(
+            images,
+            ["0"],
+            batch_size=2,
+            hook_transform=double_mean,
+            output_dtype="float16",
+        )
+        assert seen_layers == ["0"]
+        assert vrs["0"].array.dtype == np.float16
+        assert vrs["0"].array.shape == (2, 1)
 
 
 # ===========================================================================
@@ -886,6 +978,18 @@ class TestEncodeVision:
         bd.vision.extract_from(model, overwrite=True)
         assert len(forward_calls) > calls_after_first  # forward 被重新调用
         assert len(bd.vision.meta) == 2  # 仍是 2，替换而非追加
+
+    def test_extract_from_forwards_hook_transform_and_output_dtype(self):
+        bd, _ = self._make_bd_with_images()
+        model = self._make_extractor()
+        bd.vision.extract_from(
+            model,
+            hook_transform=lambda _name, act: act.mean(dim=-1, keepdim=True),
+            output_dtype="float16",
+        )
+        arr = bd.vision.get_array("0")
+        assert arr.dtype == np.float16
+        assert arr.shape == (bd.n_trials, 1)
 
 
 # ===========================================================================
@@ -1560,6 +1664,52 @@ class TestBackendRuntimeImports:
         torch.testing.assert_close(output, inputs["pixel_values"])
         assert not output.requires_grad
 
+    @pytest.mark.backend_timm
+    def test_timm_forwards_create_model_kwargs(self, monkeypatch):
+        import sys
+        from types import ModuleType
+        from unittest.mock import MagicMock
+
+        from vneurotk.vision.model.backend.timm_backend import TimmBackend
+
+        timm_mod = ModuleType("timm")
+        create_model = MagicMock(return_value=nn.Identity())
+        timm_mod.__dict__["create_model"] = create_model
+        data_mod = ModuleType("timm.data")
+        data_mod.__dict__["resolve_data_config"] = MagicMock(return_value={"input_size": (3, 32, 32)})
+        data_mod.__dict__["create_transform"] = MagicMock(return_value=lambda x: x)
+        monkeypatch.setitem(sys.modules, "timm", timm_mod)
+        monkeypatch.setitem(sys.modules, "timm.data", data_mod)
+
+        backend = TimmBackend(device="cpu", num_classes=0, global_pool="avg")
+        backend.load("resnet18", pretrained=False)
+
+        create_model.assert_called_once_with("resnet18", pretrained=False, num_classes=0, global_pool="avg")
+
+    @pytest.mark.backend_thingsvision
+    def test_thingsvision_passes_source_to_get_extractor(self, monkeypatch):
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from vneurotk.vision.model.backend.thingsvision_backend import ThingsVisionBackend
+
+        fake_extractor = SimpleNamespace(model=nn.Identity(), get_transformations=lambda: lambda x: x)
+        get_extractor = MagicMock(return_value=fake_extractor)
+        tv_mod = ModuleType("thingsvision")
+        tv_mod.__dict__["get_extractor"] = get_extractor
+        monkeypatch.setitem(sys.modules, "thingsvision", tv_mod)
+
+        backend = ThingsVisionBackend(source="timm", device="cpu")
+        backend.load("vit_base_patch16_224", pretrained=False)
+
+        get_extractor.assert_called_once_with(
+            model_name="vit_base_patch16_224",
+            source="timm",
+            device="cpu",
+            pretrained=False,
+        )
+
 
 @pytest.mark.backend_transformers
 @requires_torch
@@ -1612,15 +1762,19 @@ class TestTransformersBackendLoading:
         assert first_provenance.preprocessing != second_provenance.preprocessing
 
     @staticmethod
-    def _mock_transformers(monkeypatch, model_name, *, vision_only_config=False):
+    def _mock_transformers(monkeypatch, model_name, *, vision_only_config=False, model_type=None):
         import sys
         from types import ModuleType, SimpleNamespace
         from unittest.mock import MagicMock
 
         transformers = ModuleType("transformers")
 
-        vision_config = object()
-        config = vision_config if vision_only_config else SimpleNamespace(vision_config=vision_config)
+        vision_config = SimpleNamespace(model_type=model_type) if model_type is not None else object()
+        config = (
+            vision_config
+            if vision_only_config
+            else SimpleNamespace(vision_config=vision_config, model_type=model_type or "")
+        )
         model = nn.Linear(2, 2)
 
         auto_config = MagicMock()
@@ -1646,12 +1800,15 @@ class TestTransformersBackendLoading:
             setattr(transformers, name, value)
         monkeypatch.setitem(sys.modules, "transformers", transformers)
 
-        if "clip" in model_name:
+        effective = (model_type or "").lower()
+        if effective in ("clip", "clip_vision_model") or (not effective and "clip" in model_name):
             expected_processor = clip_processor
             expected_model = clip_model
             expected_config = vision_config
             uses_auto_model = False
-        elif "siglip" in model_name:
+        elif effective in ("siglip", "siglip_vision_model") or (
+            not effective and "siglip" in model_name and "siglip2" not in model_name
+        ):
             expected_processor = auto_processor
             expected_model = siglip_model
             expected_config = vision_config
@@ -1664,6 +1821,11 @@ class TestTransformersBackendLoading:
 
         return SimpleNamespace(
             auto_config=auto_config,
+            auto_model=auto_model,
+            clip_model=clip_model,
+            siglip_model=siglip_model,
+            auto_processor=auto_processor,
+            clip_processor=clip_processor,
             model=model,
             expected_processor=expected_processor,
             expected_model=expected_model,
@@ -1716,11 +1878,63 @@ class TestTransformersBackendLoading:
 
         backend.load(model_name, pretrained=True)
 
-        mocked.auto_config.from_pretrained.assert_not_called()
+        mocked.auto_config.from_pretrained.assert_called_once_with(model_name)
         mocked.expected_processor.from_pretrained.assert_called_once_with(model_name)
         mocked.expected_model.from_pretrained.assert_called_once_with(model_name, use_safetensors=True)
         assert backend.model is mocked.model
         assert not backend.model.training
+
+    def test_local_dir_routes_by_config_model_type_not_path_name(self, monkeypatch):
+        from vneurotk.vision.model.backend.transformers_backend import TransformersBackend
+
+        local_dir = "/tmp/my_clip_experiment"
+        mocked = self._mock_transformers(monkeypatch, local_dir, model_type="dinov2")
+        backend = TransformersBackend(device="cpu")
+
+        backend.load(local_dir, pretrained=True)
+
+        mocked.clip_model.from_pretrained.assert_not_called()
+        mocked.auto_model.from_pretrained.assert_called_once_with(local_dir, use_safetensors=True)
+
+    def test_siglip2_routes_to_auto_model_when_siglip2_class_unavailable(self, monkeypatch):
+        from vneurotk.vision.model.backend.transformers_backend import TransformersBackend
+
+        mocked = self._mock_transformers(monkeypatch, "google/siglip2-base-patch16-224", model_type="siglip2")
+        backend = TransformersBackend(device="cpu")
+
+        backend.load("google/siglip2-base-patch16-224", pretrained=True)
+
+        mocked.siglip_model.from_pretrained.assert_not_called()
+        mocked.auto_model.from_pretrained.assert_called_once_with(
+            "google/siglip2-base-patch16-224", use_safetensors=True
+        )
+
+    def test_revision_local_files_only_and_torch_dtype_forwarded(self, monkeypatch):
+        from vneurotk.vision.model.backend.transformers_backend import TransformersBackend
+
+        mocked = self._mock_transformers(monkeypatch, "facebook/dinov2-base", model_type="dinov2")
+        backend = TransformersBackend(
+            device="cpu",
+            revision="abc123",
+            local_files_only=True,
+            torch_dtype=torch.bfloat16,
+        )
+
+        backend.load("facebook/dinov2-base", pretrained=True)
+
+        mocked.auto_config.from_pretrained.assert_called_once_with(
+            "facebook/dinov2-base", revision="abc123", local_files_only=True
+        )
+        mocked.auto_processor.from_pretrained.assert_called_once_with(
+            "facebook/dinov2-base", revision="abc123", local_files_only=True
+        )
+        mocked.auto_model.from_pretrained.assert_called_once_with(
+            "facebook/dinov2-base",
+            use_safetensors=True,
+            revision="abc123",
+            local_files_only=True,
+            torch_dtype=torch.bfloat16,
+        )
 
 
 def _timm_installed():
@@ -2175,6 +2389,38 @@ class TestRelevantImages:
         stimuli = {0: "img0", 1: "img1"}
         result = vd._relevant_images(stimuli)
         assert list(result.keys()) == [0, 1]
+
+    def test_relevant_images_returns_lazy_subset_without_decoding(self):
+        from collections.abc import Mapping
+
+        from vneurotk.vision.data import _SubsetImageSource
+
+        accessed: list[int] = []
+
+        class CountingSource(Mapping):
+            def __init__(self, keys):
+                self._keys = list(keys)
+
+            def __getitem__(self, key):
+                accessed.append(key)
+                return f"img-{key}"
+
+            def __iter__(self):
+                return iter(self._keys)
+
+            def __len__(self):
+                return len(self._keys)
+
+            def __contains__(self, key):
+                return key in self._keys
+
+        vd = self._make_vd([2, 0, 2])
+        subset = vd._relevant_images(CountingSource([0, 1, 2]))
+        assert isinstance(subset, _SubsetImageSource)
+        assert accessed == []
+        assert list(subset.keys()) == [2, 0]
+        assert subset[2] == "img-2"
+        assert accessed == [2]
 
 
 # ===========================================================================

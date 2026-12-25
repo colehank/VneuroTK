@@ -7,8 +7,10 @@ objects from raw arrays — no :class:`BaseData` required.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Integral, Real
+from typing import Literal, cast
 
 import numpy as np
 from loguru import logger
@@ -37,13 +39,14 @@ class TrialStructure:
     All fields are written atomically by :meth:`BaseData._apply_trial_structure`.
     """
 
-    stim_labels: np.ndarray
-    trial: np.ndarray
     trial_starts: np.ndarray
     trial_ends: np.ndarray
     vision_onsets: np.ndarray
     vision_info: VisionInfo
     trial_info: TrialInfo
+    trial_stim_ids: np.ndarray | None = None
+    stim_labels: np.ndarray | None = None
+    trial: np.ndarray | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -71,7 +74,7 @@ def _validate_sfreq(sfreq: float) -> None:
         raise ValueError("sfreq must be a finite number greater than 0.")
 
 
-def _validate_window(trial_window: list[float | int]) -> None:
+def _validate_window(trial_window: Sequence[float | int]) -> None:
     """Require a finite, ordered two-entry trial window."""
     if not isinstance(trial_window, (list, tuple)) or len(trial_window) != 2:
         raise ValueError("trial_window must contain exactly two entries.")
@@ -98,23 +101,34 @@ def _validate_neuro_shape(neuro_shape: tuple[int, ...], expected_ndim: int, mode
         raise ValueError(f"{mode} neuro data must have positive time and channel dimensions.")
 
 
+def has_overlapping_trials(trial_starts: np.ndarray, trial_ends: np.ndarray) -> bool:
+    """Return True if any two trial intervals ``[start, end)`` overlap."""
+    starts = np.asarray(trial_starts)
+    ends = np.asarray(trial_ends)
+    if len(starts) <= 1:
+        return False
+    order = np.argsort(starts, kind="stable")
+    sorted_starts = starts[order]
+    sorted_ends = ends[order]
+    return bool(np.any(sorted_starts[1:] < sorted_ends[:-1]))
+
+
 def _validate_continuous_boundaries(
     vision_onsets: np.ndarray,
     trial_starts: np.ndarray,
     trial_ends: np.ndarray,
     ntime: int,
+    *,
+    allow_overlap: bool = False,
 ) -> None:
-    """Require in-recording, pairwise-disjoint continuous trials."""
+    """Require in-recording (and optionally pairwise-disjoint) continuous trials."""
     if np.any(vision_onsets < 0) or np.any(vision_onsets >= ntime):
         raise ValueError("vision_onsets must be within the recording.")
     if np.any(trial_ends <= trial_starts):
         raise ValueError("continuous trial end must be greater than start.")
     if np.any(trial_starts < 0) or np.any(trial_ends > ntime):
         raise ValueError("continuous trial boundaries must be fully within the recording.")
-    order = np.argsort(trial_starts, kind="stable")
-    sorted_starts = trial_starts[order]
-    sorted_ends = trial_ends[order]
-    if np.any(sorted_starts[1:] < sorted_ends[:-1]):
+    if not allow_overlap and has_overlapping_trials(trial_starts, trial_ends):
         raise ValueError("continuous trial boundaries must not overlap.")
 
 
@@ -150,21 +164,24 @@ def validate_trial_structure_state(
     *,
     data_mode: str,
     neuro_shape: tuple[int, ...],
-    stim_labels: np.ndarray,
-    trial: np.ndarray,
     trial_starts: np.ndarray,
     trial_ends: np.ndarray,
     vision_onsets: np.ndarray,
     vision_info: VisionInfo,
     trial_info: TrialInfo,
+    trial_stim_ids: np.ndarray | None = None,
+    stim_labels: np.ndarray | None = None,
+    trial: np.ndarray | None = None,
     trial_meta: object = None,
+    allow_overlap: bool = True,
 ) -> None:
     """Validate a complete persisted or mutable trial structure."""
     expected_ndim = 2 if data_mode == "continuous" else 3
     _validate_neuro_shape(neuro_shape, expected_ndim=expected_ndim, mode=data_mode)
 
-    labels = np.asarray(stim_labels)
-    trial_array = np.asarray(trial)
+    if trial_stim_ids is None and (stim_labels is None or trial is None):
+        raise ValueError("Either trial_stim_ids or both stim_labels and trial are required.")
+
     starts = np.asarray(trial_starts)
     ends = np.asarray(trial_ends)
     onsets = np.asarray(vision_onsets)
@@ -179,19 +196,33 @@ def validate_trial_structure_state(
     if len(ends) != n_trials or len(onsets) != n_trials:
         raise ValueError("trial_starts, trial_ends, and vision_onsets must have the same length.")
 
+    if trial_stim_ids is not None:
+        stim_ids_arr = _coerce_scalar_array(trial_stim_ids)
+        _validate_1d("trial_stim_ids", stim_ids_arr)
+        if len(stim_ids_arr) != n_trials:
+            raise ValueError(f"trial_stim_ids length must match trial count {n_trials}, got {len(stim_ids_arr)}.")
+
     if data_mode == "continuous":
         ntime = neuro_shape[0]
-        if labels.shape != (ntime,):
-            raise ValueError(f"continuous stim_labels must have shape ({ntime},), got {labels.shape}.")
-        if trial_array.shape != (ntime,):
-            raise ValueError(f"continuous trial must have shape ({ntime},), got {trial_array.shape}.")
-        _validate_continuous_boundaries(onsets, starts, ends, ntime)
+        if stim_labels is not None:
+            labels = np.asarray(stim_labels)
+            if labels.shape != (ntime,):
+                raise ValueError(f"continuous stim_labels must have shape ({ntime},), got {labels.shape}.")
+        if trial is not None:
+            trial_array = np.asarray(trial)
+            if trial_array.shape != (ntime,):
+                raise ValueError(f"continuous trial must have shape ({ntime},), got {trial_array.shape}.")
+        _validate_continuous_boundaries(onsets, starts, ends, ntime, allow_overlap=allow_overlap)
     else:
         expected_shape = neuro_shape[:2]
-        if labels.shape != expected_shape:
-            raise ValueError(f"epochs stim_labels must have shape {expected_shape}, got {labels.shape}.")
-        if trial_array.shape != expected_shape:
-            raise ValueError(f"epochs trial must have shape {expected_shape}, got {trial_array.shape}.")
+        if stim_labels is not None:
+            labels = np.asarray(stim_labels)
+            if labels.shape != expected_shape:
+                raise ValueError(f"epochs stim_labels must have shape {expected_shape}, got {labels.shape}.")
+        if trial is not None:
+            trial_array = np.asarray(trial)
+            if trial_array.shape != expected_shape:
+                raise ValueError(f"epochs trial must have shape {expected_shape}, got {trial_array.shape}.")
         if n_trials != neuro_shape[0]:
             raise ValueError(f"trial array lengths must match epoch count {neuro_shape[0]}, got {n_trials}.")
         ntime = neuro_shape[1]
@@ -212,11 +243,15 @@ def validate_trial_structure_state(
 
 def build_trial_structure_continuous(
     visual_ids: np.ndarray,
-    trial_window: list[float | int],
+    trial_window: Sequence[float | int],
     vision_onsets: np.ndarray,
     ntime: int,
     sfreq: float,
     neuro_shape: tuple[int, ...] | None = None,
+    *,
+    allow_overlap: bool = True,
+    unit: Literal["auto", "seconds", "samples"] = "auto",
+    materialize_dense: bool = False,
 ) -> TrialStructure:
     """Build a :class:`TrialStructure` for continuous (raw) recordings.
 
@@ -224,9 +259,9 @@ def build_trial_structure_continuous(
     ----------
     visual_ids : np.ndarray
         Stimulus ID per onset, shape ``(n_onsets,)``.
-    trial_window : list of float | int
+    trial_window : sequence of float | int
         Two-element ``[start, end]`` relative to each onset.
-        Float values are seconds; int values are samples.
+        With ``unit="auto"``, float values are seconds and int values are samples.
     vision_onsets : np.ndarray
         Onset sample indices, shape ``(n_onsets,)``.
     ntime : int
@@ -235,6 +270,13 @@ def build_trial_structure_continuous(
         Sampling frequency in Hz.
     neuro_shape : tuple of int or None
         Full neural-array shape, validated as ``(ntime, nchan)`` when provided.
+    allow_overlap : bool, default=True
+        Allow overlapping trial windows when ``True``.
+    unit : {"auto", "seconds", "samples"}, default="auto"
+        Unit interpretation for *trial_window*.
+    materialize_dense : bool, default=False
+        When ``True``, allocate dense ``(ntime,)`` ``stim_labels`` and ``trial``
+        arrays. Raises ``ValueError`` if trials overlap.
 
     Returns
     -------
@@ -255,16 +297,17 @@ def build_trial_structure_continuous(
             raise ValueError("ntime must match the continuous neuro time dimension.")
     elif isinstance(ntime, (bool, np.bool_)) or not isinstance(ntime, Integral) or ntime <= 0:
         raise ValueError("continuous neuro data must have positive time and channel dimensions.")
-    tw_samples = _window_to_samples(trial_window, sfreq)
+    tw_samples = _window_to_samples(trial_window, sfreq, unit=unit)
     if tw_samples[0] >= tw_samples[1]:
         raise ValueError("trial_window must span at least one sample after conversion.")
     trial_starts = vision_onsets + tw_samples[0]
     trial_ends = vision_onsets + tw_samples[1]
-    _validate_continuous_boundaries(vision_onsets, trial_starts, trial_ends, ntime)
-    stim_labels = _stim_labels_continuous(ntime, vision_onsets, visual_ids)
-    trial = np.full(ntime, np.nan)
-    for i, (ts, te) in enumerate(zip(trial_starts, trial_ends, strict=True)):
-        trial[ts:te] = i
+    _validate_continuous_boundaries(vision_onsets, trial_starts, trial_ends, ntime, allow_overlap=allow_overlap)
+    stim_labels: np.ndarray | None = None
+    trial: np.ndarray | None = None
+    if materialize_dense:
+        stim_labels = _stim_labels_continuous(ntime, vision_onsets, visual_ids)
+        trial = _trial_array_continuous(ntime, trial_starts, trial_ends)
     vision_info = _build_vision_info(visual_ids)
     logger.info(
         "Configured (raw): {} trials, {} unique stimuli",
@@ -272,13 +315,14 @@ def build_trial_structure_continuous(
         vision_info["n_stim"],
     )
     return TrialStructure(
-        stim_labels=stim_labels,
-        trial=trial,
         trial_starts=trial_starts,
         trial_ends=trial_ends,
         vision_onsets=vision_onsets,
         vision_info=vision_info,
-        trial_info={"baseline": [tw_samples[0], 0], "trial_window": tw_samples},
+        trial_info={"baseline": [min(tw_samples[0], 0), 0], "trial_window": tw_samples},
+        trial_stim_ids=visual_ids.copy(),
+        stim_labels=stim_labels,
+        trial=trial,
     )
 
 
@@ -287,6 +331,8 @@ def build_trial_structure_epochs(
     vision_onsets: np.ndarray | None,
     neuro_shape: tuple,
     existing_vision_onsets: np.ndarray | None = None,
+    *,
+    materialize_dense: bool = False,
 ) -> TrialStructure:
     """Build a :class:`TrialStructure` for pre-epoched recordings.
 
@@ -300,6 +346,9 @@ def build_trial_structure_epochs(
         Shape of the neuro array ``(n_trials, n_timebins, ...)``.
     existing_vision_onsets : np.ndarray or None
         Fallback: onsets already stored on the Recording before this call.
+    materialize_dense : bool, default=False
+        When ``True``, allocate dense ``(n_trials, n_timebins)``
+        ``stim_labels`` and ``trial`` arrays.
 
     Returns
     -------
@@ -331,8 +380,11 @@ def build_trial_structure_epochs(
         raise ValueError("vision_onsets must be within each epoch.")
     vision_onsets = selected_onsets
 
-    stim_labels = _stim_labels_epochs(n_trials, n_timebins, vision_onsets, visual_ids)
-    trial = np.stack([np.full(n_timebins, i, dtype=float) for i in range(n_trials)])
+    stim_labels: np.ndarray | None = None
+    trial: np.ndarray | None = None
+    if materialize_dense:
+        stim_labels = _stim_labels_epochs(n_trials, n_timebins, vision_onsets, visual_ids)
+        trial = _trial_array_epochs(n_trials, n_timebins)
     vision_info = _build_vision_info(visual_ids)
     if np.all(vision_onsets == vision_onsets[0]):
         onset = int(vision_onsets[0])
@@ -341,19 +393,23 @@ def build_trial_structure_epochs(
             "trial_window": [-onset, n_timebins - onset],
         }
     else:
-        trial_info: TrialInfo = {
-            "baseline": [[-int(onset), 0] for onset in vision_onsets],
-            "trial_window": [[-int(onset), n_timebins - int(onset)] for onset in vision_onsets],
-        }
+        trial_info = cast(
+            TrialInfo,
+            {
+                "baseline": [[-int(onset), 0] for onset in vision_onsets],
+                "trial_window": [[-int(onset), n_timebins - int(onset)] for onset in vision_onsets],
+            },
+        )
     logger.info("Configured (epochs): {} trials, {} unique stimuli", n_trials, vision_info["n_stim"])
     return TrialStructure(
-        stim_labels=stim_labels,
-        trial=trial,
-        trial_starts=np.zeros(n_trials, dtype=int),
-        trial_ends=np.full(n_trials, n_timebins, dtype=int),
+        trial_starts=np.zeros(n_trials, dtype=np.int64),
+        trial_ends=np.full(n_trials, n_timebins, dtype=np.int64),
         vision_onsets=vision_onsets,
         vision_info=vision_info,
         trial_info=trial_info,
+        trial_stim_ids=visual_ids.copy(),
+        stim_labels=stim_labels,
+        trial=trial,
     )
 
 
@@ -387,23 +443,52 @@ def _stim_labels_epochs(
     return arr
 
 
-def _window_to_samples(trial_window: list[float | int], sfreq: float) -> list[int]:
+def _trial_array_continuous(ntime: int, trial_starts: np.ndarray, trial_ends: np.ndarray) -> np.ndarray:
+    """Build dense 1-D trial-ID array for non-overlapping continuous trials."""
+    starts = np.asarray(trial_starts)
+    ends = np.asarray(trial_ends)
+    if has_overlapping_trials(starts, ends):
+        raise ValueError(
+            "Dense 1-D trial array cannot represent overlapping continuous trials; "
+            "use trial_starts, trial_ends, and neuro.epochs instead."
+        )
+    trial = np.full(ntime, np.nan)
+    for i, (ts, te) in enumerate(zip(starts, ends, strict=True)):
+        trial[int(ts) : int(te)] = i
+    return trial
+
+
+def _trial_array_epochs(n_trials: int, n_timebins: int) -> np.ndarray:
+    """Build dense 2-D trial-ID array for epoched data."""
+    return np.broadcast_to(np.arange(n_trials, dtype=float)[:, None], (n_trials, n_timebins)).copy()
+
+
+def _window_to_samples(
+    trial_window: Sequence[float | int],
+    sfreq: float,
+    unit: Literal["auto", "seconds", "samples"] = "auto",
+) -> list[int]:
     """Convert a trial window ``[start, end]`` to sample offsets."""
+    if unit not in ("auto", "seconds", "samples"):
+        raise ValueError(f"Invalid unit {unit!r}; expected 'auto', 'seconds', or 'samples'.")
     result: list[int] = []
     for val in trial_window:
-        if isinstance(val, Integral):
+        if unit == "seconds":
+            result.append(int(round(float(val) * sfreq)))
+        elif unit == "samples":
+            if isinstance(val, (bool, np.bool_)) or not isinstance(val, Integral):
+                raise ValueError(f"window values must be integers when unit='samples', got {val!r}.")
+            result.append(int(val))
+        elif isinstance(val, Integral):
             result.append(int(val))
         else:
-            result.append(int(round(val * sfreq)))
+            result.append(int(round(float(val) * sfreq)))
     return result
 
 
 def _build_vision_info(visual_ids: np.ndarray) -> VisionInfo:
     """Build vision metadata while preserving scalar ID types and order."""
-    from vneurotk.core.stimulus import _unique_ordered_keys
+    from vneurotk.core.stimulus import _sort_unique_ids, _unique_ordered_keys
 
-    try:
-        unique_ids = sorted(_unique_ordered_keys(visual_ids))
-    except TypeError:
-        unique_ids = _unique_ordered_keys(visual_ids)
+    unique_ids = _sort_unique_ids(_unique_ordered_keys(visual_ids))
     return {"n_stim": len(unique_ids), "stim_ids": unique_ids}

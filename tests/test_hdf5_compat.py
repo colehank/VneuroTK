@@ -197,7 +197,7 @@ def test_configured_heterogeneous_ids_roundtrip_with_matching_metadata_types(tmp
 @pytest.mark.parametrize("bad_id", [float("nan"), float("inf"), float("-inf")])
 def test_nonfinite_float_stimulus_ids_fail_save_and_typed_load(tmp_path, bad_id):
     path = tmp_path / "bad-float.h5"
-    with pytest.raises(ValueError, match="Non-finite float (stimulus ID|object stimulus label)"):
+    with pytest.raises(ValueError, match="Non-finite float (trial )?stimulus ID"):
         _recording_with_ids([bad_id], {bad_id: np.zeros((2, 2, 3), dtype=np.uint8)}).save(path)
     assert not path.exists()
 
@@ -215,13 +215,12 @@ def test_unsupported_stimulus_ids_fail_without_replacing_target(tmp_path, bad_id
     old = b"existing destination"
     path.write_bytes(old)
     recording = _recording_with_ids([1])
-    labels = recording._stim_labels
-    onsets = recording.vision_onsets
-    vision_info = recording.vision_info
-    assert labels is not None and onsets is not None and vision_info is not None
-    labels[onsets[0]] = bad_id
-    vision_info["stim_ids"] = [bad_id]
-    with pytest.raises(TypeError, match="Unsupported (object stimulus label|stimulus ID) type"):
+    assert recording._trial_stim_ids is not None and recording.vision_info is not None
+    bad_arr = np.empty(1, dtype=object)
+    bad_arr[0] = bad_id
+    recording._trial_stim_ids = bad_arr
+    recording.vision_info["stim_ids"] = [bad_id]
+    with pytest.raises(TypeError, match="Unsupported (trial )?stimulus ID type"):
         recording.save(path)
     assert path.read_bytes() == old
     assert list(tmp_path.iterdir()) == [path]
@@ -229,11 +228,8 @@ def test_unsupported_stimulus_ids_fail_without_replacing_target(tmp_path, bad_id
 
 def test_unsupported_object_stimulus_label_never_becomes_empty(tmp_path):
     recording = _recording_with_ids(["ok"])
-    labels = recording._stim_labels
-    onsets = recording.vision_onsets
-    assert labels is not None and onsets is not None
-    labels[onsets[0]] = object()
-    with pytest.raises(TypeError, match="Unsupported object stimulus label type object"):
+    recording._trial_stim_ids = np.array([object()], dtype=object)
+    with pytest.raises(TypeError, match="Unsupported trial stimulus ID type object"):
         recording.save(tmp_path / "bad-label.h5")
     assert not list(tmp_path.iterdir())
 
@@ -333,17 +329,26 @@ def test_invalid_mutated_trial_state_preserves_target(tmp_path):
     assert list(tmp_path.iterdir()) == [path]
 
 
+def _shrink_trial_stim_ids_types(f: h5py.File) -> None:
+    del f["trial_stim_ids"]["types"]
+    f["trial_stim_ids"].create_dataset("types", data=np.array([2], dtype=np.uint8))
+
+
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [
         (lambda f: f["vision_onsets"].__setitem__(1, 40), "vision_onsets must be within the recording"),
         (lambda f: f["trial_starts"].__setitem__(0, 12), "trial end must be greater than start"),
-        (lambda f: f.attrs.__setitem__("stim_labels_shape", [2, 20]), "continuous stim_labels must have shape"),
+        (_shrink_trial_stim_ids_types, "type/value lengths differ"),
     ],
 )
-def test_schema1_invalid_trial_state_is_rejected(tmp_path, mutation, message):
+def test_schema2_invalid_trial_state_is_rejected(tmp_path, mutation, message):
     path = tmp_path / "invalid-state.h5"
     _v1_recording().save(path)
+    with h5py.File(path, "r") as f:
+        assert "trial_stim_ids" in f
+        assert "stim_labels" not in f
+        assert "trial" not in f
     with h5py.File(path, "r+") as f:
         mutation(f)
 
@@ -550,15 +555,21 @@ def test_lazy_reader_detects_replace_between_open_and_read(tmp_path, monkeypatch
 
 
 def test_v1_roundtrip_header_lazy_eager_images_and_metadata(tmp_path):
-    path = tmp_path / "v1.h5"
+    path = tmp_path / "v2.h5"
     original = _v1_recording()
     original.save(path)
 
+    assert CURRENT_SCHEMA_VERSION == 2
+    assert MIN_SUPPORTED_SCHEMA_VERSION == 0
+
     with h5py.File(path, "r") as f:
         assert f.attrs[FORMAT_MAGIC_ATTR] == FORMAT_MAGIC
-        assert f.attrs[SCHEMA_VERSION_ATTR] == CURRENT_SCHEMA_VERSION
+        assert f.attrs[SCHEMA_VERSION_ATTR] == 2
         assert isinstance(f.attrs[WRITER_VERSION_ATTR], str)
         assert f.attrs[WRITER_VERSION_ATTR]
+        assert "trial_stim_ids" in f
+        assert "stim_labels" not in f
+        assert "trial" not in f
 
     lazy = vnt.read(path)
     assert lazy._neuro is None
@@ -633,3 +644,216 @@ def test_schema1_does_not_accept_legacy_data_mode_typo(tmp_path):
         f.attrs["data_mode"] = "continues"
     with pytest.raises(ValueError, match="Invalid data_mode 'continues'"):
         vnt.read(path)
+
+
+def test_schema1_backward_compat_reads_legacy_layout(tmp_path):
+    """A synthetic schema-1 file (stim_labels + trial, no trial_stim_ids) loads cleanly."""
+    from vneurotk.io._h5_codec import write_scalar_sequence
+
+    path = tmp_path / "synthetic-v1.h5"
+    neuro = np.arange(160, dtype=np.float32).reshape(40, 4)
+    stim_labels = np.full(40, np.nan)
+    stim_labels[8] = 1.0
+    stim_labels[25] = 2.0
+    trial = np.full(40, np.nan)
+    trial[6:12] = 0.0
+    trial[23:29] = 1.0
+
+    with h5py.File(path, "w") as f:
+        f.attrs[FORMAT_MAGIC_ATTR] = FORMAT_MAGIC
+        f.attrs[SCHEMA_VERSION_ATTR] = 1
+        f.attrs[WRITER_VERSION_ATTR] = "0.2.0"
+        f.attrs["data_mode"] = "continuous"
+        f.attrs["neuro_format"] = "dense"
+        f.create_dataset("neuro", data=neuro)
+        f.create_dataset("stim_labels", data=stim_labels)
+        f.attrs["stim_labels_shape"] = [40]
+        f.create_dataset("trial", data=trial)
+        f.create_dataset("trial_starts", data=np.array([6, 23], dtype=np.int64))
+        f.create_dataset("trial_ends", data=np.array([12, 29], dtype=np.int64))
+        f.create_dataset("vision_onsets", data=np.array([8, 25], dtype=np.int64))
+        ni = f.create_group("neuro_info")
+        ni.attrs["sfreq"] = 100.0
+        ni.attrs["shape"] = [40, 4]
+        ni.create_dataset("ch_names", data=np.array(["a", "b", "c", "d"], dtype=h5py.string_dtype("utf-8")))
+        ti = f.create_group("trial_info")
+        ti.create_dataset("baseline", data=np.array([-2, 0]))
+        ti.create_dataset("trial_window", data=np.array([-2, 4]))
+        vi = f.create_group("vision_info")
+        vi.attrs["n_stim"] = 2
+        write_scalar_sequence(vi, "stim_ids", [1, 2], context="stimulus ID")
+
+    loaded = vnt.read(path)
+    assert loaded.configured is True
+    assert loaded.trial_stim_ids.tolist() == [1, 2]
+    assert loaded.vision_info == {"n_stim": 2, "stim_ids": [1, 2]}
+    epochs = loaded.neuro.epochs
+    assert epochs.shape == (2, 6, 4)
+    np.testing.assert_array_equal(epochs[0], neuro[6:12])
+    np.testing.assert_array_equal(epochs[1], neuro[23:29])
+
+
+def test_schema2_large_metadata_exceeding_64kib_roundtrips(tmp_path):
+    """Large ch_names, trial_window, and teststim (> 64 KiB) are stored as datasets."""
+    path = tmp_path / "large-meta.h5"
+    n_chan = 5000
+    ch_names = [f"very_long_channel_name_for_probe_{i:05d}" for i in range(n_chan)]
+    neuro = np.zeros((20, n_chan), dtype=np.float32)
+    bd = BaseData(neuro, {"sfreq": 100.0, "ch_names": ch_names})
+    bd.configure(stim_ids=[1, 2], trial_window=[-2, 3], vision_onsets=np.array([5, 12]))
+    assert bd.vision_info is not None
+    assert bd.trial_info is not None
+    from typing import Any, cast
+
+    large_teststim = list(range(20000))
+    large_notes = [f"note_{i:05d}" for i in range(5000)]
+    bd.vision_info["teststim"] = large_teststim
+    bd.trial_info["trial_window"] = [[-2, 3], [-2, 3]]
+    cast("dict[str, Any]", bd.trial_info)["extra_large_notes"] = large_notes
+
+    bd.save(path)
+    loaded = vnt.read(path)
+    assert loaded.vision_info is not None
+    assert loaded.trial_info is not None
+    assert loaded.neuro_info["ch_names"] == ch_names
+    assert loaded.vision_info["teststim"] == large_teststim
+    assert cast("dict[str, Any]", loaded.trial_info)["extra_large_notes"] == large_notes
+
+
+def test_schema2_trial_meta_object_nan_nullable_and_zero_columns(tmp_path):
+    """trial_meta with object np.nan, nullable string/Int64, and 0-column DataFrames roundtrip."""
+    path = tmp_path / "meta-edge.h5"
+    rec = _recording_with_ids([1, 2, 3])
+    idx = pd.Index(["r0", "r1", "r2"], name="row_id")
+    meta = pd.DataFrame(
+        {
+            "obj_with_nan": pd.Series(["alpha", np.nan, "gamma"], index=idx, dtype=object),
+            "nullable_str": pd.Series(["x", pd.NA, "z"], index=idx, dtype="string"),
+            "nullable_int": pd.array([10, pd.NA, 30], dtype="Int64"),
+        },
+        index=idx,
+    )
+    rec.trial_meta = meta
+    rec.save(path)
+    loaded = vnt.read(path)
+    assert loaded.trial_meta is not None
+    assert loaded.trial_meta.index.tolist() == ["r0", "r1", "r2"]
+    assert loaded.trial_meta.index.name == "row_id"
+    assert loaded.trial_meta["obj_with_nan"].iloc[0] == "alpha"
+    assert pd.isna(loaded.trial_meta["obj_with_nan"].iloc[1])
+    assert loaded.trial_meta["obj_with_nan"].iloc[2] == "gamma"
+    pd.testing.assert_series_equal(loaded.trial_meta["nullable_str"], meta["nullable_str"])
+    pd.testing.assert_series_equal(loaded.trial_meta["nullable_int"], meta["nullable_int"])
+
+    empty_col_path = tmp_path / "meta-zero-cols.h5"
+    zero_col_meta = pd.DataFrame(index=pd.Index(["t0", "t1", "t2"], name="trial_idx"))
+    rec.trial_meta = zero_col_meta
+    rec.save(empty_col_path)
+    loaded_empty = vnt.read(empty_col_path)
+    pd.testing.assert_frame_equal(loaded_empty.trial_meta, zero_col_meta)
+
+
+def test_schema2_inplace_save_refreshes_lazy_db_and_preserves_image_bytes(tmp_path):
+    """In-place save onto the same path keeps vision.db usable and image_bytes compact."""
+    pytest.importorskip("PIL")
+    from PIL import Image as PILImage
+
+    img_arr = np.full((8, 8, 3), 90, dtype=np.uint8)
+    img_path = tmp_path / "stim.png"
+    PILImage.fromarray(img_arr).save(img_path, format="PNG")
+
+    h5_path = tmp_path / "inplace.h5"
+    bd = BaseData(np.arange(160, dtype=np.float32).reshape(40, 4), {"sfreq": 100.0})
+    bd.configure(
+        stim_ids=[1, 2],
+        trial_window=[-2, 3],
+        vision_onsets=np.array([8, 25]),
+        vision_db={1: img_path, 2: img_path},
+    )
+    bd.vision.add(
+        VisualRepresentations(
+            [
+                VisualRepresentation(
+                    model="m",
+                    module_name="feat",
+                    module_type="Linear",
+                    stim_ids=[1, 2],
+                    array=np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
+                )
+            ]
+        )
+    )
+    bd.save(h5_path)
+
+    loaded = vnt.read(h5_path)
+    loaded.save(h5_path)
+    np.testing.assert_array_equal(loaded.vision.db[1], img_arr)
+
+    loaded.save(h5_path)
+    np.testing.assert_array_equal(loaded.vision.db[2], img_arr)
+    with h5py.File(h5_path, "r") as f:
+        assert str(f["stimuli_db"]["0"]["image"].attrs["kind"]) == "image_bytes"
+        assert str(f["stimuli_db"]["1"]["image"].attrs["kind"]) == "image_bytes"
+
+
+def test_schema2_heterogeneous_bool_int_str_ids_roundtrip_without_collision(tmp_path):
+    """bool, int, and str IDs (True, 1, False, 0, '1') never collide across stack or HDF5."""
+    from vneurotk.core.stimulus import StimulusSet
+
+    ids = [True, 1, False, 0, "1"]
+    image_list = [np.full((2, 2, 3), i, dtype=np.uint8) for i in range(len(ids))]
+    ss = StimulusSet(ids, image_list)
+    for expected, sid in zip(image_list, ids, strict=True):
+        np.testing.assert_array_equal(ss[sid], expected)
+
+    bd = BaseData(np.arange(300, dtype=np.float32).reshape(100, 3), {"sfreq": 100.0})
+    bd.configure(
+        stim_ids=ids,
+        trial_window=[-2, 3],
+        vision_onsets=np.array([10, 25, 40, 55, 70]),
+        vision_db=image_list,
+    )
+    vr_arr = np.arange(10, dtype=np.float32).reshape(5, 2)
+    bd.vision.add(
+        VisualRepresentations(
+            [
+                VisualRepresentation(
+                    model="m",
+                    module_name="layer",
+                    module_type="Linear",
+                    stim_ids=ids,
+                    array=vr_arr,
+                )
+            ]
+        )
+    )
+
+    path = tmp_path / "hetero-all.h5"
+    bd.save(path)
+    loaded = vnt.read(path)
+    loaded_ids = loaded.trial_stim_ids.tolist()
+    assert loaded_ids == ids
+    assert [type(v) for v in loaded_ids] == [bool, int, bool, int, str]
+    for expected, sid in zip(image_list, ids, strict=True):
+        np.testing.assert_array_equal(loaded.vision.db[sid], expected)
+    np.testing.assert_array_equal(loaded.vision["layer"], vr_arr)
+
+
+def test_schema2_overlapping_continuous_trials_roundtrip(tmp_path):
+    """Overlapping continuous trials persist and reload cleanly in schema v2."""
+    path = tmp_path / "overlap.h5"
+    neuro = np.arange(200, dtype=np.float32).reshape(100, 2)
+    bd = BaseData(neuro, {"sfreq": 100.0, "ch_names": ["c0", "c1"]})
+    bd.configure(stim_ids=[1, 2], trial_window=[-5, 10], vision_onsets=np.array([20, 25]))
+    bd.save(path)
+
+    with h5py.File(path, "r") as f:
+        assert f.attrs[SCHEMA_VERSION_ATTR] == 2
+        assert "trial_stim_ids" in f
+        assert "stim_labels" not in f
+        assert "trial" not in f
+
+    loaded = vnt.read(path)
+    assert loaded.configured is True
+    assert loaded.trial_stim_ids.tolist() == [1, 2]
+    np.testing.assert_array_equal(loaded.neuro.epochs, bd.neuro.epochs)

@@ -34,16 +34,19 @@ class ThingsVisionBackend(BaseBackend):
         self,
         source: str = "torchvision",
         device: str | torch.device = "cpu",
+        model_parameters: dict[str, Any] | None = None,
     ) -> None:
         try:
-            from thingsvision.model_class import Model  # noqa: F401  # ty: ignore[unresolved-import]
+            from thingsvision import get_extractor  # noqa: F401  # ty: ignore[unresolved-import]
         except ImportError as exc:
             raise ImportError(
-                "thingsvision is required for ThingsVisionBackend. Install it with: uv add 'vneurotk[thingsvision]'"
+                "thingsvision is required for ThingsVisionBackend. "
+                "Install it with: pip install 'vneurotk[thingsvision]'"
             ) from exc
 
         super().__init__(device)
         self._tv_source = source
+        self._model_parameters = model_parameters
         self._model_name: str = ""
         self._extractor = None
         self._transform = None
@@ -62,7 +65,7 @@ class ThingsVisionBackend(BaseBackend):
         pretrained : bool
             Load pretrained weights.
         """
-        from thingsvision.model_class import Model  # ty: ignore[unresolved-import]
+        from thingsvision import get_extractor  # ty: ignore[unresolved-import]
 
         logger.info(
             "Loading thingsvision model: {} (source={}, pretrained={})",
@@ -71,16 +74,18 @@ class ThingsVisionBackend(BaseBackend):
             pretrained,
         )
 
-        device_str = str(self.device)
-        self._tv_model = Model(
-            model_name=model_name,
-            pretrained=pretrained,
-            device=device_str,
-            backend="pt",
-        )
-        self.model = self._tv_model.model
+        kwargs: dict[str, Any] = {
+            "model_name": model_name,
+            "source": self._tv_source,
+            "device": str(self.device),
+            "pretrained": pretrained,
+        }
+        if self._model_parameters is not None:
+            kwargs["model_parameters"] = self._model_parameters
+        self._extractor = get_extractor(**kwargs)
+        self.model = self._extractor.model
         self.model.eval()
-        self._transform = self._tv_model.get_transformations()
+        self._transform = self._extractor.get_transformations()
         self._model_name = model_name
         self._pretrained = pretrained
         logger.info("Loaded thingsvision model: {}", model_name)
@@ -123,7 +128,7 @@ class ThingsVisionBackend(BaseBackend):
         if self.model is None:
             raise RuntimeError("Model not loaded. Call load() first.")
         px = self._move_to_device(inputs)["pixel_values"]
-        with torch.no_grad():
+        with torch.inference_mode():
             return self.model(px)
 
     def get_model_meta(self) -> ModelInfo:

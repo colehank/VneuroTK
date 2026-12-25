@@ -146,3 +146,167 @@ def test_plot_data_accepts_numpy_float_window_as_seconds():
     image = neural_axis.images[0]
     assert np.asarray(image.get_array()).shape == (2, 6)
     plt.close(figure)
+
+
+def test_literal_none_and_nan_string_labels_are_not_dropped():
+    from matplotlib import pyplot as plt
+
+    from vneurotk.viz import plot_data
+
+    neuro = np.ones((10, 2))
+    visual = np.array([None, "none", "nan", "", np.nan, "cat", None, None, None, None], dtype=object)
+
+    figure = plot_data(neuro, visual, sfreq=10.0, window=(0, 10))
+    tick_labels = [tick.get_text() for tick in figure.axes[0].get_yticklabels()]
+    assert "non.." in tick_labels[1:]
+    assert "nan" in tick_labels[1:]
+    assert "cat" in tick_labels[1:]
+    plt.close(figure)
+
+
+def test_single_baseline_point_does_not_divide_by_zero():
+    from matplotlib import pyplot as plt
+
+    from vneurotk.viz import plot_data
+
+    neuro = np.ones((10, 2))
+    figure = plot_data(
+        neuro,
+        visual=None,
+        sfreq=1000.0,
+        window=(0, 10),
+        trial_starts=np.array([2]),
+        trial_ends=np.array([3]),
+        vision_onsets=np.array([3]),
+        trial_stim_ids=np.array(["a"]),
+    )
+    assert len(figure.axes) >= 2
+    plt.close(figure)
+
+
+def test_single_sample_window_has_nondegenerate_extent():
+    from matplotlib import pyplot as plt
+
+    from vneurotk.viz import plot_data
+
+    neuro = np.ones((10, 2))
+    figure = plot_data(neuro, visual=None, sfreq=10.0, window=(3, 4))
+    neural_axis = next(axis for axis in figure.axes if axis.get_title(loc="left") == "Neural Activity")
+    extent = neural_axis.images[0].get_extent()
+    assert extent[1] > extent[0]
+    plt.close(figure)
+
+
+def test_post_onset_trial_window_and_dual_clipped_trials():
+    from matplotlib import pyplot as plt
+
+    from vneurotk.viz import plot_data
+
+    neuro = np.arange(100, dtype=float).reshape(50, 2)
+    figure = plot_data(
+        neuro,
+        visual=None,
+        sfreq=10.0,
+        window=(10, 20),
+        trial_starts=np.array([5, 12]),
+        trial_ends=np.array([35, 18]),
+        vision_onsets=np.array([2, 10]),
+        trial_stim_ids=np.array(["wide", "post"]),
+    )
+    tick_labels = [tick.get_text() for tick in figure.axes[0].get_yticklabels()]
+    assert "wid.." in tick_labels
+    assert "pos.." in tick_labels
+    plt.close(figure)
+
+
+def test_overlapping_continuous_trials_plot_via_basedata_and_plot_data():
+    from matplotlib import pyplot as plt
+
+    from vneurotk import BaseData
+    from vneurotk.viz import plot_data
+
+    neuro = np.arange(200, dtype=float).reshape(100, 2)
+    bd = BaseData.for_continuous(neuro, {"sfreq": 100.0})
+    bd.configure(stim_ids=["a", "b"], trial_window=[-5, 10], vision_onsets=np.array([20, 25]))
+
+    fig1 = bd.plot(window=(0, 50))
+    assert len(fig1.axes) >= 2
+    plt.close(fig1)
+
+    fig2 = plot_data(
+        neuro,
+        visual=None,
+        sfreq=100.0,
+        window=(0, 50),
+        trial_starts=bd.trial_starts,
+        trial_ends=bd.trial_ends,
+        vision_onsets=bd.vision_onsets,
+        trial_stim_ids=bd.trial_stim_ids,
+    )
+    assert len(fig2.axes) >= 2
+    plt.close(fig2)
+
+
+def test_explicit_unit_seconds_and_samples():
+    from matplotlib import pyplot as plt
+
+    from vneurotk.viz import plot_data
+
+    neuro = np.ones((200, 2))
+    fig_sec = plot_data(neuro, visual=None, sfreq=100.0, window=(0, 1), unit="seconds")
+    neural_sec = next(axis for axis in fig_sec.axes if axis.get_title(loc="left") == "Neural Activity")
+    assert np.asarray(neural_sec.images[0].get_array()).shape == (2, 100)
+    plt.close(fig_sec)
+
+    fig_smp = plot_data(neuro, visual=None, sfreq=100.0, window=(0, 10), unit="samples")
+    neural_smp = next(axis for axis in fig_smp.axes if axis.get_title(loc="left") == "Neural Activity")
+    assert np.asarray(neural_smp.images[0].get_array()).shape == (2, 10)
+    plt.close(fig_smp)
+
+
+def test_onset_point_uses_active_colormap_never_baseline_color():
+    """Exact onset (t == 0.0) must never receive baseline black due to colormap bin rounding."""
+    from matplotlib import colors as mcolors
+    from matplotlib import pyplot as plt
+
+    from vneurotk import BaseData
+
+    # Reproduces [-0.20, 0.59] where round(0.20 / 0.79 * 256) = 65 > floor(...) = 64
+    neuro = np.ones((400, 2), dtype=float)
+    bd = BaseData.for_continuous(neuro, {"sfreq": 100.0})
+    bd.configure(stim_ids=["grating", "checkerboard"], vision_onsets=np.array([100, 260]), trial_window=[-0.2, 0.6])
+
+    fig = bd.plot(window=(0, 400), cmap_ontime="summer", color_offtime="black")
+    sc = fig.axes[0].collections[-1]
+    rel_times = np.asarray(sc.get_array())
+    rgba = sc.to_rgba(rel_times)
+
+    baseline_rgba = np.asarray(mcolors.to_rgba("black"))
+    active_zero_rgba = np.asarray(plt.get_cmap("summer")(0.0))
+
+    neg_mask = rel_times < 0
+    zero_mask = rel_times == 0
+    pos_mask = rel_times >= 0
+    assert np.any(neg_mask) and np.any(zero_mask)
+
+    # Every t < 0 point is pure baseline black
+    np.testing.assert_allclose(rgba[neg_mask], np.broadcast_to(baseline_rgba, rgba[neg_mask].shape))
+    # Every exact onset t == 0.0 point is pure active_cmap(0.0), never black
+    np.testing.assert_allclose(rgba[zero_mask], np.broadcast_to(active_zero_rgba, rgba[zero_mask].shape))
+    # No t >= 0 point is painted baseline black
+    assert not np.any(np.all(np.isclose(rgba[pos_mask], baseline_rgba), axis=1))
+    # Off-trial samples are omitted so only the single in-trial collection is drawn
+    assert len(fig.axes[0].collections) == 1
+    plt.close(fig)
+
+
+def test_off_trial_points_are_not_drawn():
+    """Unconfigured or off-trial gaps should not render scatter points."""
+    from matplotlib import pyplot as plt
+
+    from vneurotk import BaseData
+
+    unconfigured = BaseData.for_continuous(np.ones((20, 2)), {"sfreq": 10.0})
+    fig_empty = unconfigured.plot(window=(0, 20))
+    assert len(fig_empty.axes[0].collections) == 0
+    plt.close(fig_empty)

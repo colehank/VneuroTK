@@ -14,6 +14,7 @@ import contextlib
 import re
 from abc import ABC, abstractmethod
 from collections import OrderedDict
+from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
 
@@ -49,6 +50,7 @@ class BaseBackend(ABC):
         self.model: nn.Module | None = None
         self._hooks: list[Any] = []
         self._activations: OrderedDict[str, Tensor] = OrderedDict()
+        self._hook_transform: Callable[[str, Any], Any] | None = None
         self._pretrained: bool | str = UNKNOWN
 
     # ------------------------------------------------------------------
@@ -229,8 +231,10 @@ class BaseBackend(ABC):
         result = []
         for img in images:
             if isinstance(img, (str, Path)):
-                img = PILImage.open(img)
-            elif isinstance(img, np.ndarray):
+                with PILImage.open(img) as opened:
+                    result.append(opened.convert("RGB"))
+                continue
+            if isinstance(img, np.ndarray):
                 img = PILImage.fromarray(img)
             result.append(img.convert("RGB"))
         return result
@@ -252,6 +256,10 @@ class BaseBackend(ABC):
     # ------------------------------------------------------------------
     # Hook management (shared implementation)
     # ------------------------------------------------------------------
+
+    def set_hook_transform(self, fn: Callable[[str, Any], Any] | None) -> None:
+        """Set or clear a callable applied to activations before CPU transfer."""
+        self._hook_transform = fn
 
     def register_hooks(self, layer_names: list[str]) -> None:
         """Attach forward hooks to the specified layers.
@@ -287,6 +295,8 @@ class BaseBackend(ABC):
 
             def _hook(mod: nn.Module, inp: Any, output: Any, _n: str = name) -> None:  # noqa: ARG001
                 act = output[0] if isinstance(output, tuple) else output
+                if self._hook_transform is not None:
+                    act = self._hook_transform(_n, act)
                 self._activations[_n] = act.detach().cpu()
 
             handle = module.register_forward_hook(_hook)
@@ -313,12 +323,18 @@ class BaseBackend(ABC):
         return result
 
     @contextlib.contextmanager
-    def collecting(self):
+    def collecting(self, hook_transform: Callable[[str, Any], Any] | None = None):
         """Context manager that clears the activation buffer on enter and exit.
 
         Yields the :meth:`collect_activations` callable so the caller can
         read activations after the forward pass without worrying about
         buffer state leaking between calls.
+
+        Parameters
+        ----------
+        hook_transform : callable or None
+            Optional ``(layer_name, activation) -> transformed`` callable
+            temporarily applied before moving activations to CPU.
 
         Example
         -------
@@ -326,11 +342,15 @@ class BaseBackend(ABC):
         ...     backend.forward(inputs)
         ...     acts = collect()
         """
+        prev_transform = self._hook_transform
+        if hook_transform is not None:
+            self._hook_transform = hook_transform
         self._activations.clear()
         try:
             yield self.collect_activations
         finally:
             self._activations.clear()
+            self._hook_transform = prev_transform
 
     # ------------------------------------------------------------------
     # Layer name normalization
@@ -361,4 +381,7 @@ class BaseBackend(ABC):
         """Move all Tensor values in *inputs* to :attr:`device`."""
         from torch import Tensor  # type: ignore
 
-        return {k: v.to(self.device) if isinstance(v, Tensor) else v for k, v in inputs.items()}
+        non_blocking = self.device.type == "cuda"
+        return {
+            k: v.to(self.device, non_blocking=non_blocking) if isinstance(v, Tensor) else v for k, v in inputs.items()
+        }

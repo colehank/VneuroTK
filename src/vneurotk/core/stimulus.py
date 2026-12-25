@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,18 @@ def _norm_key(sid: Any) -> Any:
     return sid.item() if hasattr(sid, "item") else sid
 
 
+def _scalar_identity(value: Any) -> tuple[str, Any]:
+    """Return a hashable key that keeps bool, numeric, and str IDs distinct."""
+    native = _norm_key(value)
+    if isinstance(native, bool):
+        return ("bool", native)
+    if isinstance(native, (int, float)):
+        return ("number", native)
+    if isinstance(native, str):
+        return ("str", native)
+    return (type(native).__qualname__, native)
+
+
 def _coerce_scalar_array(values: Any, *, copy: bool = False) -> np.ndarray:
     """Coerce scalar values without erasing heterogeneous Python types.
 
@@ -24,9 +36,8 @@ def _coerce_scalar_array(values: Any, *, copy: bool = False) -> np.ndarray:
     containing different scalar types use object dtype so identities such as
     ``True`` versus ``2`` and ``1`` versus ``"1"`` survive coercion.
     """
-    array = np.asarray(values)
     if isinstance(values, np.ndarray):
-        return array.copy() if copy else array
+        return values.copy() if copy else values
 
     object_array = np.asarray(values, dtype=object)
     scalar_types = {type(_norm_key(value)) for value in object_array.ravel()}
@@ -38,16 +49,55 @@ def _coerce_scalar_array(values: Any, *, copy: bool = False) -> np.ndarray:
     return result.copy() if copy else result
 
 
-def _unique_ordered_keys(stim_ids: Any) -> list:
+def _unique_ordered_keys(stim_ids: Any) -> list[Any]:
     """Return unique values from *stim_ids* in first-appearance order."""
-    seen: dict = {}
-    result: list = []
+    seen: set[tuple[str, Any]] = set()
+    result: list[Any] = []
     for sid in stim_ids:
         key = _norm_key(sid)
-        if key not in seen:
-            seen[key] = len(result)
+        identity = _scalar_identity(key)
+        if identity not in seen:
+            seen.add(identity)
             result.append(key)
     return result
+
+
+def _sort_unique_ids(unique_ids: list[Any]) -> list[Any]:
+    """Sort *unique_ids* only when all entries share one comparable type."""
+    if len({type(value) for value in unique_ids}) > 1:
+        return unique_ids
+    try:
+        return sorted(unique_ids)
+    except TypeError:
+        return unique_ids
+
+
+class _TypedKeyMapping(Mapping[Any, Any]):
+    """Read-only mapping that keeps bool, numeric, and str keys distinct."""
+
+    def __init__(self, entries: list[tuple[Any, Any]] | Mapping[Any, Any]) -> None:
+        pairs = entries.items() if isinstance(entries, Mapping) else entries
+        self._data: dict[tuple[str, Any], tuple[Any, Any]] = {}
+        for key, value in pairs:
+            native = _norm_key(key)
+            self._data[_scalar_identity(native)] = (native, value)
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._data[_scalar_identity(key)][1]
+
+    def __iter__(self) -> Iterator[Any]:
+        for orig_key, _ in self._data.values():
+            yield orig_key
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __contains__(self, key: object) -> bool:
+        return _scalar_identity(key) in self._data
+
+    def __repr__(self) -> str:
+        body = ", ".join(f"{k!r}: {v!r}" for k, v in self._data.values())
+        return f"{{{body}}}"
 
 
 class StimulusSet:
@@ -84,7 +134,7 @@ class StimulusSet:
     def __init__(
         self,
         stim_ids: np.ndarray | list,
-        stimuli: dict | list | np.ndarray | None = None,
+        stimuli: Mapping[Any, StimImage] | list | np.ndarray | None = None,
     ) -> None:
         self._vision_id = _coerce_scalar_array(stim_ids, copy=True)
         if self._vision_id.ndim != 1:
@@ -108,12 +158,8 @@ class StimulusSet:
 
     @property
     def unique_ids(self) -> list:
-        """Unique stimulus IDs in sorted order when their types are comparable."""
-        unique_ids = _unique_ordered_keys(self._vision_id)
-        try:
-            return sorted(unique_ids)
-        except TypeError:
-            return unique_ids
+        """Unique stimulus IDs in sorted order when all entries share one comparable type."""
+        return _sort_unique_ids(_unique_ordered_keys(self._vision_id))
 
     # --- item access ------------------------------------------------------
 
@@ -126,10 +172,13 @@ class StimulusSet:
         if isinstance(img, (str, Path)):
             try:
                 from PIL import Image  # type: ignore[import]
-
-                return Image.open(img)
             except ImportError as exc:
-                raise ImportError("Pillow is required to load images from paths.  Install with: uv add Pillow") from exc
+                raise ImportError(
+                    "Pillow is required to load images from paths. Install with: pip install Pillow"
+                ) from exc
+            with Image.open(img) as opened:
+                opened.load()
+                return opened.copy()
         return img
 
     def __len__(self) -> int:
@@ -154,7 +203,7 @@ class StimulusSet:
     # --- explicit classmethods -------------------------------------------
 
     @classmethod
-    def from_dict(cls, stim_ids: np.ndarray, stimuli: dict) -> StimulusSet:
+    def from_dict(cls, stim_ids: np.ndarray, stimuli: Mapping[Any, StimImage]) -> StimulusSet:
         """Build from an explicit ``{stim_id: image}`` mapping.
 
         Parameters
@@ -180,12 +229,7 @@ class StimulusSet:
         if ss._vision_id.ndim != 1:
             raise ValueError(f"stim_ids must be 1-D, got shape {ss._vision_id.shape}")
 
-        normalized_stimuli = {_norm_key(k): v for k, v in stimuli.items()}
-        unique_ids = _unique_ordered_keys(ss._vision_id)
-        missing = [stim_id for stim_id in unique_ids if stim_id not in normalized_stimuli]
-        if missing:
-            raise ValueError(f"stimuli mapping is missing {len(missing)} unique stimulus ID(s): {missing}")
-        ss._stimuli = {stim_id: normalized_stimuli[stim_id] for stim_id in unique_ids}
+        ss._stimuli = StimulusSet._build_from_dict(ss._vision_id, stimuli)
         return ss
 
     @classmethod
@@ -215,7 +259,7 @@ class StimulusSet:
         unique_ordered = _unique_ordered_keys(ids)
         if len(unique_ordered) != len(images):
             raise ValueError(f"images length {len(images)} != {len(unique_ordered)} unique stim IDs")
-        return cls.from_dict(ids, dict(zip(unique_ordered, images, strict=True)))
+        return cls.from_dict(ids, _TypedKeyMapping(list(zip(unique_ordered, images, strict=True))))
 
     @classmethod
     def from_h5(cls, stim_ids: np.ndarray, lazy_dict: Any) -> StimulusSet:
@@ -277,15 +321,26 @@ class StimulusSet:
         )
 
     @staticmethod
+    def _build_from_dict(stim_ids: np.ndarray, stimuli: Mapping[Any, Any]) -> _TypedKeyMapping:
+        """Validate completeness, drop extra entries, and preserve typed keys."""
+        indexed: dict[tuple[str, Any], tuple[Any, Any]] = {}
+        for k, v in stimuli.items():
+            native = _norm_key(k)
+            indexed[_scalar_identity(native)] = (native, v)
+        unique_ids = _unique_ordered_keys(stim_ids)
+        missing = [stim_id for stim_id in unique_ids if _scalar_identity(stim_id) not in indexed]
+        if missing:
+            raise ValueError(f"stimuli mapping is missing {len(missing)} unique stimulus ID(s): {missing}")
+        return _TypedKeyMapping([(stim_id, indexed[_scalar_identity(stim_id)][1]) for stim_id in unique_ids])
+
+    @staticmethod
     def _build_stimuli(
         stim_ids: np.ndarray,
-        stimuli: dict | list | np.ndarray,
+        stimuli: Mapping[Any, Any] | list | np.ndarray,
     ) -> Mapping[Any, Any]:
-        from collections.abc import Mapping as _M
-
-        if isinstance(stimuli, _M):
+        if isinstance(stimuli, Mapping):
             if isinstance(stimuli, dict):
-                return {_norm_key(k): v for k, v in stimuli.items()}
+                return StimulusSet._build_from_dict(stim_ids, stimuli)
             return stimuli  # LazyH5Dict or other Mapping — preserve for lazy access
 
         seq: list = stimuli if isinstance(stimuli, list) else list(stimuli)
@@ -296,16 +351,19 @@ class StimulusSet:
         mode = StimulusSet._infer_stimuli_mode(len(seq), n_unique, n_onsets)
         if mode == "by_unique":
             logger.debug("StimulusSet: auto-assigning {} images by unique-id order", n_unique)
-            return {uid: seq[i] for i, uid in enumerate(unique_ordered)}
+            return _TypedKeyMapping(list(zip(unique_ordered, seq, strict=True)))
         else:
             logger.debug(
                 "StimulusSet: aggregating {} onset images into {} unique ids",
                 n_onsets,
                 n_unique,
             )
-            result: dict[Any, StimImage] = {}
+            seen: set[tuple[str, Any]] = set()
+            entries: list[tuple[Any, StimImage]] = []
             for sid, img in zip(stim_ids, seq, strict=True):
                 key = _norm_key(sid)
-                if key not in result:
-                    result[key] = img
-            return result
+                identity = _scalar_identity(key)
+                if identity not in seen:
+                    seen.add(identity)
+                    entries.append((key, img))
+            return _TypedKeyMapping(entries)

@@ -59,16 +59,20 @@ def _decode_image(data: Any, kind: str) -> Any:
         try:
             from PIL import Image  # type: ignore[import]
 
-            return np.asarray(Image.open(path_str).convert("RGB"))
+            with Image.open(path_str) as opened:
+                return np.asarray(opened.convert("RGB"))
         except ImportError as exc:
-            raise ImportError("Pillow is required to load images saved as paths.  Install with: uv add Pillow") from exc
+            raise ImportError(
+                "Pillow is required to load images saved as paths.  Install with: pip install Pillow"
+            ) from exc
     if kind == "image_bytes":
         try:
             import io
 
             from PIL import Image  # type: ignore[import]
 
-            return np.asarray(Image.open(io.BytesIO(data.tobytes())).convert("RGB"))
+            with io.BytesIO(data.tobytes()) as buf, Image.open(buf) as opened:
+                return np.asarray(opened.convert("RGB"))
         except ImportError as exc:
-            raise ImportError("Pillow is required to load image_bytes.  Install with: uv add Pillow") from exc
+            raise ImportError("Pillow is required to load image_bytes.  Install with: pip install Pillow") from exc
     return data

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 from loguru import logger
 
+from vneurotk.core.stimulus import _scalar_identity
 from vneurotk.vision.representation.visual_representations import (
     VisualRepresentation,
     VisualRepresentations,
@@ -15,6 +17,34 @@ from vneurotk.vision.representation.visual_representations import (
 
 if TYPE_CHECKING:
     import h5py
+
+
+class _SubsetImageSource(Mapping[Any, Any]):
+    """Lazy subset view over an image source without eager image loading."""
+
+    def __init__(self, source: Any, ordered_ids: list[Any]) -> None:
+        self._source = source
+        self._ordered_ids = tuple(ordered_ids)
+        self._identity_keys = {_scalar_identity(sid): sid for sid in self._ordered_ids}
+
+    @property
+    def source(self) -> Any:
+        """Underlying image source wrapped by this subset view."""
+        return self._source
+
+    def __len__(self) -> int:
+        return len(self._ordered_ids)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._ordered_ids)
+
+    def __contains__(self, key: object) -> bool:
+        return _scalar_identity(key) in self._identity_keys
+
+    def __getitem__(self, key: Any) -> Any:
+        if _scalar_identity(key) not in self._identity_keys:
+            raise KeyError(key)
+        return self._source[key]
 
 
 class VisionData:
@@ -92,8 +122,14 @@ class VisionData:
 
     @staticmethod
     def _assert_stim_ids_cover_output_order(vr: Any, output_order: np.ndarray) -> None:
-        vr_ids = set(vr.stim_ids)
-        missing = list(dict.fromkeys(sid for sid in output_order.tolist() if sid not in vr_ids))
+        vr_ids = {_scalar_identity(sid) for sid in vr.stim_ids}
+        missing: list[Any] = []
+        seen_missing: set[tuple[str, Any]] = set()
+        for sid in output_order.tolist():
+            identity = _scalar_identity(sid)
+            if identity not in vr_ids and identity not in seen_missing:
+                missing.append(sid)
+                seen_missing.add(identity)
         if missing:
             raise ValueError(
                 f"VR '{vr.module_name}' (model='{vr.model}') stim_ids do not cover "
@@ -102,7 +138,7 @@ class VisionData:
 
     @staticmethod
     def _assert_unique_stim_ids(vr: VisualRepresentation) -> None:
-        if len(set(vr.stim_ids)) != len(vr.stim_ids):
+        if len({_scalar_identity(sid) for sid in vr.stim_ids}) != len(vr.stim_ids):
             raise ValueError(
                 f"VisionData stores unique-stimulus representations; VR '{vr.module_name}' "
                 f"(model='{vr.model}') contains repeated stim_ids."
@@ -134,6 +170,8 @@ class VisionData:
         batch_size: int = 32,
         overwrite: bool = False,
         stimulus_content_hash: str | None = None,
+        hook_transform: Callable[[str, Any], Any] | None = None,
+        output_dtype: str | np.dtype | None = None,
     ) -> None:
         """Extract DNN features and store them.
 
@@ -158,6 +196,11 @@ class VisionData:
         stimulus_content_hash : str or None
             Optional caller-computed digest attached to records extracted in
             this call.
+        hook_transform : callable or None
+            Optional ``(layer_name, activation) -> transformed`` callable applied
+            before moving activations off-device.
+        output_dtype : str or np.dtype or None
+            Optional NumPy dtype to cast extracted activations to.
 
         Raises
         ------
@@ -183,6 +226,8 @@ class VisionData:
             batch_size=batch_size,
             overwrite=overwrite,
             stimulus_content_hash=stimulus_content_hash,
+            hook_transform=hook_transform,
+            output_dtype=output_dtype,
         )
 
     def _run_extraction(
@@ -192,6 +237,9 @@ class VisionData:
         batch_size: int,
         overwrite: bool,
         stimulus_content_hash: str | None = None,
+        *,
+        hook_transform: Callable[[str, Any], Any] | None = None,
+        output_dtype: str | np.dtype | None = None,
     ) -> None:
         """Internal: run extraction via *model* and store results."""
         pending = self._pending_modules(model.model_id, model.module_names, overwrite)
@@ -221,6 +269,10 @@ class VisionData:
         extraction_kwargs: dict[str, Any] = {"batch_size": batch_size}
         if stimulus_content_hash is not None:
             extraction_kwargs["stimulus_content_hash"] = stimulus_content_hash
+        if hook_transform is not None:
+            extraction_kwargs["hook_transform"] = hook_transform
+        if output_dtype is not None:
+            extraction_kwargs["output_dtype"] = output_dtype
         visual_representations = model.extract_for_modules(images, pending, **extraction_kwargs)
 
         self.add(visual_representations, overwrite=overwrite)
@@ -231,14 +283,20 @@ class VisionData:
             return list(module_names)
         return [m for m in module_names if (model_id, m) not in self._records]
 
-    def _relevant_images(self, stimuli: Any) -> dict:
-        unique_ids: list = list(dict.fromkeys(self._output_order.tolist()))
+    def _relevant_images(self, stimuli: Any) -> _SubsetImageSource:
+        unique_ids: list[Any] = []
+        seen: set[tuple[str, Any]] = set()
+        for sid in self._output_order.tolist():
+            identity = _scalar_identity(sid)
+            if identity not in seen:
+                seen.add(identity)
+                unique_ids.append(sid)
         missing = [sid for sid in unique_ids if sid not in stimuli]
         if missing:
             raise ValueError(
                 f"Image source does not cover output_order. Missing {len(missing)} stimulus ID(s): {missing}."
             )
-        return {sid: stimuli[sid] for sid in unique_ids}
+        return _SubsetImageSource(stimuli, unique_ids)
 
     # ------------------------------------------------------------------
     # HDF5 persistence
@@ -421,6 +479,47 @@ class VisionData:
             raise KeyError(f"Module {name!r} found in {len(matches)} models: {models}. Specify model= to disambiguate.")
         return self._align_vr(matches[0][1])
 
+    def filter(self, mask: pd.Series | np.ndarray) -> VisualRepresentations:
+        """Return a :class:`VisualRepresentations` aligned to ``output_order``.
+
+        Always returns a :class:`VisualRepresentations` collection, even when
+        *mask* matches a single module.
+
+        Parameters
+        ----------
+        mask : pd.Series or np.ndarray of bool
+            1-D boolean mask aligned to :attr:`meta` rows.
+        """
+        records = list(self._records.values())
+        arr = np.asarray(mask)
+        if arr.ndim == 0:
+            raise TypeError(
+                "Boolean index must be a 1-D array aligned to meta rows. "
+                "Got a scalar — did you mean meta['col'] == value instead of 'col' == value?"
+            )
+        bool_mask = arr.astype(bool)
+        filtered = [vr for vr, keep in zip(records, bool_mask, strict=True) if keep]
+        aligned = [
+            VisualRepresentation(
+                model=vr.model,
+                module_name=vr.module_name,
+                module_type=vr.module_type,
+                stim_ids=list(self._output_order),
+                array=self._align_vr(vr),
+                provenance=vr.provenance,
+                _allow_repeated_stim_ids=True,
+            )
+            for vr in filtered
+        ]
+        return VisualRepresentations(aligned)
+
+    def get_array(self, name: str, model: str | None = None) -> np.ndarray:
+        """Return the output-order-aligned activation array for *name*.
+
+        Alias for :meth:`by_module`.
+        """
+        return self.by_module(name, model=model)
+
     def __getitem__(self, key: pd.Series | np.ndarray | str | int) -> np.ndarray | VisualRepresentations:
         """Output-order-aligned indexing.
 
@@ -455,31 +554,24 @@ class VisionData:
         filtered = [vr for vr, keep in zip(records, bool_mask, strict=True) if keep]
         if len(filtered) == 1:
             return self._align_vr(filtered[0])
-
-        aligned = [
-            VisualRepresentation(
-                model=vr.model,
-                module_name=vr.module_name,
-                module_type=vr.module_type,
-                stim_ids=list(self._output_order),
-                array=self._align_vr(vr),
-                provenance=vr.provenance,
-                _allow_repeated_stim_ids=True,
-            )
-            for vr in filtered
-        ]
-        return VisualRepresentations(aligned)
+        return self.filter(bool_mask)
 
     def _align_vr(self, vr: VisualRepresentation) -> np.ndarray:
         """Re-index *vr*'s array to match ``output_order``.
 
-        Uses ``vr._id_to_idx`` (built once at construction time) rather than
-        rebuilding the mapping on every cache miss.
+        Uses ``vr._identity_to_idx`` (built once at construction time) rather than
+        rebuilding the mapping on every cache miss. Returned arrays are read-only
+        to prevent callers from silently mutating the alignment cache.
         """
         key = (vr.model, vr.module_name)
         if key not in self._align_cache:
-            indices = np.array([vr._id_to_idx[sid] for sid in self._output_order])
-            self._align_cache[key] = vr.array[indices]
+            indices = np.array(
+                [vr._identity_to_idx[_scalar_identity(sid)] for sid in self._output_order],
+                dtype=np.intp,
+            )
+            aligned = vr.array[indices]
+            aligned.setflags(write=False)
+            self._align_cache[key] = aligned
         return self._align_cache[key]
 
     def __repr__(self) -> str:

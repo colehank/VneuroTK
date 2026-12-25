@@ -31,8 +31,10 @@ class TimmBackend(BaseBackend):
     def __init__(
         self,
         device: str | torch.device = "cpu",
+        **create_model_kwargs: Any,
     ) -> None:
         super().__init__(device)
+        self._create_model_kwargs = create_model_kwargs
         self._model_name: str = ""
         self._transform = None
         self._data_config: dict[str, Any] = {}
@@ -55,10 +57,12 @@ class TimmBackend(BaseBackend):
             import timm  # type: ignore
             from timm.data import create_transform, resolve_data_config  # type: ignore
         except ImportError as exc:
-            raise ImportError("timm is required for TimmBackend. Install it with: uv add 'vneurotk[timm]'") from exc
+            raise ImportError(
+                "timm is required for TimmBackend. Install it with: pip install 'vneurotk[timm]'"
+            ) from exc
 
         logger.info("Loading timm model: {} (pretrained={})", model_name, pretrained)
-        self.model = timm.create_model(model_name, pretrained=pretrained)
+        self.model = timm.create_model(model_name, pretrained=pretrained, **self._create_model_kwargs)
         self.model.eval()
         self.model.to(self.device)
 
@@ -109,7 +113,7 @@ class TimmBackend(BaseBackend):
         if self.model is None:
             raise RuntimeError("Model not loaded. Call load() first.")
         px = self._move_to_device(inputs)["pixel_values"]
-        with torch.no_grad():
+        with torch.inference_mode():
             return self.model(px)
 
     def get_model_meta(self) -> ModelInfo:

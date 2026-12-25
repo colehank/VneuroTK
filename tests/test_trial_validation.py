@@ -6,7 +6,12 @@ import numpy as np
 import pytest
 
 from vneurotk.core import BaseData
-from vneurotk.neuro.trial import _validate_continuous_boundaries, _window_to_samples
+from vneurotk.neuro.trial import (
+    _validate_continuous_boundaries,
+    _window_to_samples,
+    build_trial_structure_continuous,
+    has_overlapping_trials,
+)
 
 
 def test_continuous_onsets_must_be_one_dimensional() -> None:
@@ -95,18 +100,56 @@ def test_continuous_neuro_dimensions_are_validated(neuro, message) -> None:
 
 
 @pytest.mark.parametrize(
-    ("onsets", "window", "message"),
+    ("onsets", "window", "allow_overlap", "message"),
     [
-        (np.array([2]), [-5, 5], "fully within the recording"),
-        (np.array([98]), [-5, 5], "fully within the recording"),
-        (np.array([20, 25]), [-5, 10], "must not overlap"),
+        (np.array([2]), [-5, 5], True, "fully within the recording"),
+        (np.array([98]), [-5, 5], True, "fully within the recording"),
+        (np.array([20, 25]), [-5, 10], False, "must not overlap"),
     ],
 )
-def test_continuous_trial_boundaries_are_validated(onsets, window, message) -> None:
+def test_continuous_trial_boundaries_are_validated(onsets, window, allow_overlap, message) -> None:
     data = BaseData(np.zeros((100, 2)), {"sfreq": 100.0})
 
     with pytest.raises(ValueError, match=message):
-        data.configure(stim_ids=np.arange(len(onsets)), trial_window=window, vision_onsets=onsets)
+        data.configure(
+            stim_ids=np.arange(len(onsets)),
+            trial_window=window,
+            vision_onsets=onsets,
+            allow_overlap=allow_overlap,
+        )
+
+
+def test_build_trial_structure_continuous_allows_overlap_by_default() -> None:
+    ts = build_trial_structure_continuous(
+        visual_ids=np.array([10, 20]),
+        trial_window=[-5, 10],
+        vision_onsets=np.array([20, 25]),
+        ntime=100,
+        sfreq=100.0,
+    )
+    assert has_overlapping_trials(ts.trial_starts, ts.trial_ends) is True
+    np.testing.assert_array_equal(ts.trial_starts, [15, 20])
+    np.testing.assert_array_equal(ts.trial_ends, [30, 35])
+    assert ts.trial_stim_ids is not None
+    np.testing.assert_array_equal(ts.trial_stim_ids, [10, 20])
+
+
+def test_configure_allows_overlapping_continuous_trials_by_default() -> None:
+    neuro = np.arange(200, dtype=np.float32).reshape(100, 2)
+    data = BaseData(neuro, {"sfreq": 100.0})
+
+    data.configure(stim_ids=[10, 20], trial_window=[-5, 10], vision_onsets=np.array([20, 25]))
+
+    assert data.configured is True
+    assert data.trial_starts is not None and data.trial_ends is not None
+    assert has_overlapping_trials(data.trial_starts, data.trial_ends) is True
+    np.testing.assert_array_equal(data.trial_stim_ids, [10, 20])
+    epochs = data.neuro.epochs
+    assert epochs.shape == (2, 15, 2)
+    np.testing.assert_array_equal(epochs[0], neuro[15:30])
+    np.testing.assert_array_equal(epochs[1], neuro[20:35])
+    with pytest.raises(ValueError, match="overlap"):
+        _ = data.trial
 
 
 def test_continuous_onsets_may_be_unsorted_when_trials_do_not_overlap() -> None:
@@ -220,7 +263,12 @@ def test_configure_failure_leaves_unconfigured_state_atomic() -> None:
     data = BaseData(np.zeros((100, 2)), {"sfreq": 100.0})
 
     with pytest.raises(ValueError, match="must not overlap"):
-        data.configure(stim_ids=[1, 2], trial_window=[-5, 10], vision_onsets=np.array([20, 25]))
+        data.configure(
+            stim_ids=[1, 2],
+            trial_window=[-5, 10],
+            vision_onsets=np.array([20, 25]),
+            allow_overlap=False,
+        )
 
     assert data.configured is False
     assert data.stim_labels is None
@@ -307,7 +355,12 @@ def test_reconfigure_failure_preserves_previous_trial_state() -> None:
     }
 
     with pytest.raises(ValueError, match="must not overlap"):
-        data.configure(stim_ids=[3, 4], trial_window=[-5, 10], vision_onsets=np.array([20, 25]))
+        data.configure(
+            stim_ids=[3, 4],
+            trial_window=[-5, 10],
+            vision_onsets=np.array([20, 25]),
+            allow_overlap=False,
+        )
 
     assert data.configured is True
     np.testing.assert_array_equal(data.stim_labels, before["stim_labels"])

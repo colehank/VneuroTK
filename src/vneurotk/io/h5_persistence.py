@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+from vneurotk.core.stimulus import _coerce_scalar_array
 from vneurotk.io._h5_codec import (
     FileIdentity,
     H5StorageOptions,
@@ -46,7 +47,7 @@ FORMAT_MAGIC = "recording"
 SCHEMA_VERSION_ATTR = "vneurotk_schema_version"
 WRITER_VERSION_ATTR = "writer_version"
 MIN_SUPPORTED_SCHEMA_VERSION = 0
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -121,13 +122,17 @@ def _normalize_v0(f: h5py.File) -> dict[str, str]:
     return {"data_mode": data_mode}
 
 
-def _normalize_v1(f: h5py.File) -> dict[str, str]:
-    """Read required schema-v1 values without legacy aliases."""
+def _normalize_versioned(f: h5py.File, schema_version: int) -> dict[str, str]:
+    """Read required schema>=1 values without legacy aliases."""
     if "data_mode" not in f.attrs:
-        raise ValueError("Invalid schema-1 VneuroTK HDF5 file: missing required root attribute 'data_mode'.")
+        raise ValueError(
+            f"Invalid schema-{schema_version} VneuroTK HDF5 file: missing required root attribute 'data_mode'."
+        )
     data_mode = _decode_text_attr(f.attrs["data_mode"])
     if not data_mode:
-        raise ValueError("Invalid schema-1 VneuroTK HDF5 file: root attribute 'data_mode' must be nonempty.")
+        raise ValueError(
+            f"Invalid schema-{schema_version} VneuroTK HDF5 file: root attribute 'data_mode' must be nonempty."
+        )
     return {"data_mode": data_mode}
 
 
@@ -140,8 +145,9 @@ def _is_sparse(arr: np.ndarray) -> bool:
     """Return True when *arr* is worth storing in COO sparse format.
 
     Samples up to 100 000 elements at random (seed fixed for reproducibility)
-    and returns True when more than half of them are zero.  Only meaningful
-    for 3-D arrays (epochs layout); callers should skip 2-D inputs.
+    without copying *arr* and returns True when more than 85 % of them are
+    zero.  Only meaningful for 3-D arrays (epochs layout); callers should skip
+    2-D inputs.
 
     Parameters
     ----------
@@ -152,10 +158,12 @@ def _is_sparse(arr: np.ndarray) -> bool:
     -------
     bool
     """
-    flat = arr.ravel()
-    n_sample = min(100_000, flat.size)
-    idx = np.random.default_rng(seed=0).integers(0, flat.size, size=n_sample)
-    return bool((flat[idx] == 0).mean() > 0.5)
+    if arr.size == 0:
+        return False
+    n_sample = min(100_000, arr.size)
+    idx = np.random.default_rng(seed=0).integers(0, arr.size, size=n_sample)
+    coords = np.unravel_index(idx, arr.shape)
+    return bool((arr[coords] == 0).mean() > 0.85)
 
 
 def save_recording(
@@ -191,17 +199,28 @@ def save_recording(
             f.attrs[SCHEMA_VERSION_ATTR] = CURRENT_SCHEMA_VERSION
             f.attrs[WRITER_VERSION_ATTR] = _package_version()
             neuro_shape = _write_neuro(f, bd, options)
-            _write_stim_labels(f, bd)
-            _write_trial_arrays(f, bd)
-            _write_neuro_info(f, bd, neuro_shape)
-            _write_vision_info(f, bd)
-            _write_trial_info(f, bd)
+            _write_trial_arrays(f, bd, options)
+            _write_neuro_info(f, bd, neuro_shape, options)
+            _write_vision_info(f, bd, options)
+            _write_trial_info(f, bd, options)
             _write_trial_meta(f, bd)
             _write_vision_store(f, bd, options)
             _write_stimuli_db(f, bd, options)
             f.flush()
         _validate_written_file(temp_path)
         os.replace(temp_path, fpath)
+        if bd._vision_data is not None:
+            from vneurotk.core.stimulus import StimulusSet
+            from vneurotk.io.loader import LazyH5Dict
+
+            db = bd._vision_data._vision_db
+            lazy_db = (
+                db
+                if isinstance(db, LazyH5Dict)
+                else (db.stimuli if isinstance(db, StimulusSet) and isinstance(db.stimuli, LazyH5Dict) else None)
+            )
+            if lazy_db is not None and lazy_db._path.resolve() == fpath.resolve():
+                lazy_db._refresh_identity(file_identity(fpath))
     finally:
         try:
             temp_path.unlink()
@@ -217,9 +236,14 @@ def _validate_written_file(fpath: Path) -> None:
         info = _detect_format(f, fpath)
         if info.schema_version != CURRENT_SCHEMA_VERSION:
             raise ValueError(f"Temporary HDF5 file has unexpected schema version {info.schema_version}.")
-        _read_neuro(f, fpath)
+        _, neuro_shape, _ = _read_neuro(f, fpath)
         if "data_mode" not in f.attrs:
             raise ValueError("Temporary HDF5 file is missing required data_mode metadata.")
+        _read_neuro_info(f, neuro_shape)
+        _read_vision_info(f)
+        _read_trial_info(f)
+        if "trial_meta" in f:
+            _read_trial_meta(f)
 
 
 def _write_neuro(f: h5py.File, bd: BaseData, options: H5StorageOptions) -> tuple[int, ...]:
@@ -239,13 +263,19 @@ def _write_neuro(f: h5py.File, bd: BaseData, options: H5StorageOptions) -> tuple
     use_coo = neuro_arr.ndim == 3 and _is_sparse(neuro_arr)
 
     if use_coo:
-        from scipy.sparse import coo_matrix
-
-        flat = neuro_arr.reshape(-1, neuro_arr.shape[-1])
-        sparse = coo_matrix(flat)
-        f.create_dataset("neuro_row", data=sparse.row, **dataset_kwargs(sparse.row, options))
-        f.create_dataset("neuro_col", data=sparse.col, **dataset_kwargs(sparse.col, options))
-        f.create_dataset("neuro_data", data=sparse.data, **dataset_kwargs(sparse.data, options))
+        i0, i1, i2 = np.nonzero(neuro_arr)
+        n_time = neuro_arr.shape[1]
+        n_rows = neuro_arr.shape[0] * n_time
+        n_cols = neuro_arr.shape[2]
+        row_i64 = i0.astype(np.int64) * n_time + i1
+        row_dtype = np.int32 if n_rows <= np.iinfo(np.int32).max else np.int64
+        col_dtype = np.int32 if n_cols <= np.iinfo(np.int32).max else np.int64
+        row = row_i64.astype(row_dtype, copy=False)
+        col = i2.astype(col_dtype, copy=False)
+        data = neuro_arr[i0, i1, i2]
+        f.create_dataset("neuro_row", data=row, **dataset_kwargs(row, options))
+        f.create_dataset("neuro_col", data=col, **dataset_kwargs(col, options))
+        f.create_dataset("neuro_data", data=data, **dataset_kwargs(data, options))
         f.attrs["neuro_format"] = "coo"
         f.attrs["neuro_shape"] = list(neuro_arr.shape)
         f.attrs["neuro_dtype"] = str(neuro_arr.dtype)
@@ -255,69 +285,86 @@ def _write_neuro(f: h5py.File, bd: BaseData, options: H5StorageOptions) -> tuple
     return neuro_shape
 
 
-def _write_stim_labels(f: h5py.File, bd: BaseData) -> None:
-    if bd.stim_labels is None:
-        return
-    sl_flat = bd.stim_labels.ravel()
-    if sl_flat.dtype == object:
-        write_scalar_sequence(
-            f,
-            "stim_labels",
-            sl_flat,
-            allow_missing=True,
-            context="object stimulus label",
-        )
-        f.attrs["stim_labels_encoding"] = "typed_scalars"
-    else:
-        f.create_dataset("stim_labels", data=sl_flat)
-        f.attrs["stim_labels_encoding"] = "native"
-        # Keep this historical flag for readers predating typed scalar labels.
-        f.attrs["stim_labels_is_str"] = False
-    f.attrs["stim_labels_shape"] = list(bd.stim_labels.shape)
-
-
-def _write_trial_arrays(f: h5py.File, bd: BaseData) -> None:
+def _write_trial_arrays(f: h5py.File, bd: BaseData, options: H5StorageOptions) -> None:
+    if bd.data_mode in ("continuous", "epochs"):
+        write_scalar_sequence(f, "trial_stim_ids", bd.trial_stim_ids, context="trial stimulus ID")
     for name, value in (
-        ("trial", bd.trial),
         ("trial_starts", bd.trial_starts),
         ("trial_ends", bd.trial_ends),
         ("vision_onsets", bd.vision_onsets),
     ):
         if value is not None:
-            f.create_dataset(name, data=value)
+            f.create_dataset(name, data=value, **dataset_kwargs(value, options))
     f.attrs["data_mode"] = bd.data_mode
 
 
-def _write_neuro_info(f: h5py.File, bd: BaseData, neuro_shape: tuple[int, ...]) -> None:
+def _write_neuro_info(
+    f: h5py.File,
+    bd: BaseData,
+    neuro_shape: tuple[int, ...],
+    options: H5StorageOptions,
+) -> None:
     ni = f.create_group("neuro_info")
     for k, v in bd.neuro_info.items():
         if k == "shape" or v is None:
             continue
         if isinstance(v, list):
-            ni.attrs[k] = np.array(v, dtype=h5py.string_dtype()) if all(isinstance(x, str) for x in v) else np.array(v)
+            if all(isinstance(x, str) for x in v):
+                ni.create_dataset(k, data=np.array(v, dtype=h5py.string_dtype("utf-8")))
+            else:
+                arr = np.array(v)
+                ni.create_dataset(k, data=arr, **dataset_kwargs(arr, options))
+        elif isinstance(v, (np.ndarray, tuple)):
+            arr = np.asarray(v)
+            if arr.dtype.kind == "U":
+                ni.create_dataset(k, data=arr.astype(h5py.string_dtype("utf-8")))
+            else:
+                ni.create_dataset(k, data=arr, **dataset_kwargs(arr, options))
         else:
             ni.attrs[k] = v
     ni.attrs["shape"] = neuro_shape
 
 
-def _write_vision_info(f: h5py.File, bd: BaseData) -> None:
+def _write_vision_info(f: h5py.File, bd: BaseData, options: H5StorageOptions) -> None:
     if not bd.vision_info:
         return
     vi = f.create_group("vision_info")
     for key, value in bd.vision_info.items():
         if key == "stim_ids":
             write_scalar_sequence(vi, "stim_ids", value, context="stimulus ID")
-        elif value is not None:
+        elif value is None:
+            continue
+        elif isinstance(value, (list, tuple, np.ndarray)):
+            if isinstance(value, (list, tuple)) and len(value) == 0:
+                write_scalar_sequence(vi, key, [], context=f"vision_info[{key!r}]")
+                continue
+            arr = np.asarray(value)
+            if (
+                isinstance(value, (list, tuple))
+                and arr.ndim == 1
+                and (arr.dtype.kind == "O" or len({type(x) for x in value}) > 1)
+            ):
+                write_scalar_sequence(vi, key, value, context=f"vision_info[{key!r}]")
+            elif arr.dtype.kind == "U":
+                vi.create_dataset(key, data=arr.astype(h5py.string_dtype("utf-8")))
+            else:
+                vi.create_dataset(key, data=arr, **dataset_kwargs(arr, options))
+        else:
             vi.attrs[key] = value
 
 
-def _write_trial_info(f: h5py.File, bd: BaseData) -> None:
+def _write_trial_info(f: h5py.File, bd: BaseData, options: H5StorageOptions) -> None:
     if not bd.trial_info:
         return
     ti = f.create_group("trial_info")
     for key, value in bd.trial_info.items():
-        if value is not None:
-            ti.attrs[key] = np.array(value)
+        if value is None:
+            continue
+        arr = np.asarray(value)
+        if arr.dtype.kind == "U":
+            ti.create_dataset(key, data=arr.astype(h5py.string_dtype("utf-8")))
+        else:
+            ti.create_dataset(key, data=arr, **dataset_kwargs(arr, options))
 
 
 def _write_trial_meta(f: h5py.File, bd: BaseData) -> None:
@@ -418,8 +465,33 @@ def _write_stimuli_db(f: h5py.File, bd: BaseData, options: H5StorageOptions) -> 
     db = bd._vision_data.db if bd._vision_data is not None else None
     if db is None:
         return
+    from vneurotk.core.stimulus import StimulusSet
+    from vneurotk.io.loader import LazyH5Dict
+
+    lazy_db: LazyH5Dict | None = None
+    if isinstance(db, LazyH5Dict):
+        lazy_db = db
+    elif isinstance(db, StimulusSet) and isinstance(db.stimuli, LazyH5Dict):
+        lazy_db = db.stimuli
+
     grp = f.create_group("stimuli_db")
     grp.attrs["encoding"] = "ordered_entries_v1"
+
+    if lazy_db is not None:
+        with lazy_db.open():
+            for position, stim_id in enumerate(lazy_db):
+                entry = grp.create_group(str(position))
+                write_scalar_sequence(entry, "id", [stim_id], context="stimulus ID")
+                raw_data, raw_kind = lazy_db._read_raw_item(stim_id)
+                if raw_kind == "path":
+                    data, kind = _encode_image(raw_data)
+                else:
+                    data, kind = raw_data, raw_kind
+                kwargs = dataset_kwargs(data, options) if kind == "array" else {}
+                entry.create_dataset("image", data=data, **kwargs)
+                entry["image"].attrs["kind"] = kind
+        return
+
     for position, (stim_id, img) in enumerate(db.items()):
         entry = grp.create_group(str(position))
         write_scalar_sequence(entry, "id", [stim_id], context="stimulus ID")
@@ -516,9 +588,12 @@ def load_recording(fpath: Path) -> BaseData:
     with h5py.File(fpath, "r") as f:
         file_token = open_file_identity(f)
         format_info = _detect_format(f, fpath)
-        normalized = _normalize_v0(f) if format_info.schema_version == 0 else _normalize_v1(f)
+        normalized = (
+            _normalize_v0(f) if format_info.schema_version == 0 else _normalize_versioned(f, format_info.schema_version)
+        )
         neuro, neuro_shape, neuro_loader = _read_neuro(f, fpath, file_token)
         neuro_info = _read_neuro_info(f, neuro_shape)
+        trial_stim_ids = _read_trial_stim_ids(f)
         stim_labels = _read_stim_labels(f)
         vision_info = _read_vision_info(f)
         trial, trial_starts, trial_ends, vision_onsets = _read_trial_arrays(f)
@@ -545,6 +620,7 @@ def load_recording(fpath: Path) -> BaseData:
         vision_onsets=vision_onsets,
         trial_meta=trial_meta,
         data_mode=data_mode,
+        trial_stim_ids=trial_stim_ids,
     )
     if neuro_loader is not None:
         bd.set_neuro_loader(neuro_loader)
@@ -552,7 +628,7 @@ def load_recording(fpath: Path) -> BaseData:
         try:
             bd._validate_state()
         except (TypeError, ValueError, RuntimeError) as exc:
-            raise ValueError(f"Invalid schema-1 VneuroTK HDF5 file {fpath}: {exc}") from exc
+            raise ValueError(f"Invalid schema-{format_info.schema_version} VneuroTK HDF5 file {fpath}: {exc}") from exc
     _read_vision_data(fpath, bd, _has_vision_store, _has_stimuli_db, file_token)
     return bd
 
@@ -589,6 +665,13 @@ def _read_neuro(
         raise ValueError(f"Invalid dense neuro data in {fpath}: missing required dataset 'neuro'.")
     neuro_shape = tuple(f["neuro"].shape)
     return None, neuro_shape, LazyNeuroLoader(_make_dense_loader(fpath, identity))
+
+
+def _read_trial_stim_ids(f: h5py.File) -> np.ndarray | None:
+    """Read schema-v2 compact ``trial_stim_ids`` sequence when present."""
+    if "trial_stim_ids" not in f:
+        return None
+    return _coerce_scalar_array(read_scalar_sequence(f, "trial_stim_ids"))
 
 
 def _read_trial_arrays(
@@ -650,33 +733,47 @@ def _read_vision_data(
 
 
 def _decode_attr(value: Any) -> Any:
-    """Convert an HDF5 attribute value to a Python native type.
+    """Convert an HDF5 attribute or dataset value to a Python native type.
 
     Parameters
     ----------
     value : Any
-        Raw value read from ``h5py.AttributeManager``.
+        Raw value read from ``h5py.AttributeManager`` or ``h5py.Dataset``.
 
     Returns
     -------
     Any
-        ``list`` for ``np.ndarray``, ``int`` for ``np.integer``,
-        ``float`` for ``np.floating``, original value otherwise.
+        ``str`` for ``bytes`` / ``np.bytes_``, ``list`` for ``np.ndarray``,
+        ``int`` for ``np.integer``, ``float`` for ``np.floating``, ``bool``
+        for ``np.bool_``, original value otherwise.
     """
+    if isinstance(value, (bytes, np.bytes_)):
+        return decode_text(value)
     if isinstance(value, np.ndarray):
+        if value.dtype.kind in ("S", "O"):
+            return _decode_attr(value.tolist())
         return value.tolist()
+    if isinstance(value, list):
+        return [_decode_attr(item) for item in value]
     if isinstance(value, np.integer):
         return int(value)
     if isinstance(value, np.floating):
         return float(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
     return value
 
 
 def _read_neuro_info(f: h5py.File, neuro_shape: tuple) -> dict:
     neuro_info: dict = {}
     if "neuro_info" in f:
-        for key in f["neuro_info"].attrs:
-            neuro_info[key] = _decode_attr(f["neuro_info"].attrs[key])
+        ni = f["neuro_info"]
+        for key in ni.attrs:
+            neuro_info[key] = _decode_attr(ni.attrs[key])
+        for key in ni:
+            item = ni[key]
+            if isinstance(item, h5py.Dataset):
+                neuro_info[key] = _decode_attr(item[()])
     if "shape" in neuro_info:
         try:
             declared_shape = tuple(int(dim) for dim in neuro_info["shape"])
@@ -719,11 +816,17 @@ def _read_vision_info(f: h5py.File) -> dict:
     vi_grp = f["vision_info"]
     for key in vi_grp.attrs:
         vision_info[key] = _decode_attr(vi_grp.attrs[key])
-    if "stim_ids" in vi_grp:
-        if isinstance(vi_grp["stim_ids"], h5py.Group):
-            vision_info["stim_ids"] = read_scalar_sequence(vi_grp, "stim_ids")
-        else:
-            vision_info["stim_ids"] = vi_grp["stim_ids"][:].tolist()
+    for key in vi_grp:
+        item = vi_grp[key]
+        if key == "stim_ids":
+            if isinstance(item, h5py.Group):
+                vision_info["stim_ids"] = read_scalar_sequence(vi_grp, "stim_ids")
+            else:
+                vision_info["stim_ids"] = item[:].tolist()
+        elif isinstance(item, h5py.Group):
+            vision_info[key] = read_scalar_sequence(vi_grp, key)
+        elif isinstance(item, h5py.Dataset):
+            vision_info[key] = _decode_attr(item[()])
     return vision_info
 
 
@@ -731,8 +834,13 @@ def _read_trial_info(f: h5py.File) -> dict:
     trial_info: dict = {}
     if "trial_info" not in f:
         return trial_info
-    for key in f["trial_info"].attrs:
-        trial_info[key] = _decode_attr(f["trial_info"].attrs[key])
+    ti = f["trial_info"]
+    for key in ti.attrs:
+        trial_info[key] = _decode_attr(ti.attrs[key])
+    for key in ti:
+        item = ti[key]
+        if isinstance(item, h5py.Dataset):
+            trial_info[key] = _decode_attr(item[()])
     return trial_info
 
 
@@ -755,10 +863,11 @@ def _read_trial_meta(f: h5py.File) -> pd.DataFrame | None:
     else:
         labels = read_scalar_sequence(tm, "column_labels")
         column_index = pd.Index(labels)
+    row_index = _read_pandas_index(tm["index"])
     series = [_read_pandas_series(tm["columns"][str(position)]) for position in range(len(labels))]
-    frame = pd.concat(series, axis=1) if series else pd.DataFrame()
+    frame = pd.concat(series, axis=1) if series else pd.DataFrame(index=row_index)
     frame.columns = column_index
-    frame.index = _read_pandas_index(tm["index"])
+    frame.index = row_index
     return frame
 
 
@@ -795,7 +904,7 @@ def _read_pandas_series(group: h5py.Group) -> pd.Series:
         unit = _decode_text_attr(group.attrs.get("unit", "ns"))
         return pd.Series(group["values"][:].view(f"datetime64[{unit}]")).astype(dtype)
     if kind in ("nullable", "object_scalars"):
-        values = read_scalar_sequence(group, "values")
+        values = read_scalar_sequence(group, "values", allow_nonfinite=True)
         return pd.Series(values, dtype=dtype if kind == "nullable" else object)
     values = group["values"][:]
     if values.dtype.kind in ("S", "O"):

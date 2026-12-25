@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+import sys
+
 import matplotlib.ticker as ticker  # type: ignore
 import numpy as np
 
@@ -5,7 +9,7 @@ import numpy as np
 # ---------------------------------------------------------------------------
 # Label helpers
 # ---------------------------------------------------------------------------
-def _truncate_label(label: str, maxlen: int = 3) -> str:
+def _truncate_label(label: object, maxlen: int = 3) -> str:
     """Shorten a label string for axis display."""
     if label is None:
         return "none"
@@ -13,9 +17,28 @@ def _truncate_label(label: str, maxlen: int = 3) -> str:
     return f"{s[:maxlen]}.." if len(s) > maxlen else s
 
 
-def _is_null(v) -> bool:
-    """Check if a label value is null/missing."""
-    return v is None or (isinstance(v, float) and np.isnan(v)) or str(v).strip().upper() in ("NONE", "NAN", "")
+def _is_null(v: object) -> bool:
+    """Check if a label value is null/missing.
+
+    Only actual missing values (``None``, ``NaN``, ``NaT``, ``pd.NA``, and
+    empty string ``""``) are treated as null.  Legitimate label strings such
+    as ``"none"`` or ``"nan"`` return ``False``.
+    """
+    if v is None:
+        return True
+    if isinstance(v, str):
+        return v == ""
+    if isinstance(v, (float, np.floating)):
+        return bool(np.isnan(v))
+    if isinstance(v, (np.datetime64, np.timedelta64)):
+        return bool(np.isnat(v))
+    pd_mod = sys.modules.get("pandas")
+    if pd_mod is not None and (v is pd_mod.NA or v is pd_mod.NaT):
+        return True
+    try:
+        return bool(v != v)
+    except (TypeError, ValueError):
+        return False
 
 
 # ---------------------------------------------------------------------------

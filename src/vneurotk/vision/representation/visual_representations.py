@@ -8,6 +8,7 @@ from typing import Any, overload
 import numpy as np
 import pandas as pd
 
+from vneurotk.core.stimulus import _scalar_identity
 from vneurotk.vision.meta import ExtractionProvenance
 
 __all__ = ["VisualRepresentation", "VisualRepresentations"]
@@ -71,13 +72,14 @@ class VisualRepresentation:
             )
 
         duplicate_ids: list[Any] = []
-        duplicate_id_set: set[Any] = set()
-        seen_ids: set[Any] = set()
+        duplicate_id_set: set[tuple[str, Any]] = set()
+        seen_ids: set[tuple[str, Any]] = set()
         for stim_id in stim_ids:
-            if stim_id in seen_ids and stim_id not in duplicate_id_set:
+            identity = _scalar_identity(stim_id)
+            if identity in seen_ids and identity not in duplicate_id_set:
                 duplicate_ids.append(stim_id)
-                duplicate_id_set.add(stim_id)
-            seen_ids.add(stim_id)
+                duplicate_id_set.add(identity)
+            seen_ids.add(identity)
         if duplicate_ids and not _allow_repeated_stim_ids:
             raise ValueError(
                 f"stim_ids must be unique for model={model!r}, module={module_name!r}; "
@@ -97,6 +99,9 @@ class VisualRepresentation:
         self._array_loader: Callable[[], np.ndarray] | None = array_loader
         self._shape: tuple | None = resolved_shape if self._array is None else None
         self._id_to_idx: dict[Any, int] = {sid: i for i, sid in enumerate(self.stim_ids)}
+        self._identity_to_idx: dict[tuple[str, Any], int] = {
+            _scalar_identity(sid): i for i, sid in enumerate(self.stim_ids)
+        }
 
     @property
     def array(self) -> np.ndarray:
@@ -109,7 +114,20 @@ class VisualRepresentation:
 
     @array.setter
     def array(self, value: np.ndarray) -> None:
-        self._array = np.asarray(value)
+        arr = np.asarray(value)
+        if arr.ndim < 1:
+            raise ValueError(
+                f"Activation array for model={self.model!r}, module={self.module_name!r} "
+                f"must have at least one dimension; got shape {arr.shape}."
+            )
+        if arr.shape[0] != len(self.stim_ids):
+            raise ValueError(
+                f"Array first dimension {arr.shape[0]} does not match stim_ids length "
+                f"{len(self.stim_ids)} for model={self.model!r}, module={self.module_name!r} "
+                f"(shape={arr.shape})."
+            )
+        self._array = arr
+        self._array_loader = None
         self._shape = None
 
     @property
@@ -137,7 +155,7 @@ class VisualRepresentation:
         VisualRepresentation
         """
         ids_list = list(ids)
-        indices = np.array([self._id_to_idx[sid] for sid in ids_list])
+        indices = np.array([self._identity_to_idx[_scalar_identity(sid)] for sid in ids_list], dtype=np.intp)
         return VisualRepresentation(
             model=self.model,
             module_name=self.module_name,

@@ -62,9 +62,9 @@ class BlockLevelSelector(ModuleSelector):
 
     Parameters
     ----------
-    max_depth : int
-        Maximum nesting depth to include (default 2).  Controls how
-        deeply nested sub-blocks are included.
+    max_depth : int or None
+        Optional maximum nesting depth cap (default ``None``). When ``None``,
+        each architecture pattern uses its own built-in depth limit.
     include_patterns : list[str] or None
         Additional regex patterns to include alongside defaults.
     """
@@ -83,7 +83,7 @@ class BlockLevelSelector(ModuleSelector):
 
     def __init__(
         self,
-        max_depth: int = 2,
+        max_depth: int | None = None,
         include_patterns: list[str] | None = None,
         arch_patterns: list[tuple[str, int]] | None = None,
     ) -> None:
@@ -141,20 +141,34 @@ class BlockLevelSelector(ModuleSelector):
         -------
         list[str]
         """
-        selected: list[str] = []
+        matched_names: set[str] = set()
 
-        for m in modules:
-            matched = any(pat.match(m.name) and m.depth <= max_d for pat, max_d in self._compiled_patterns)
-            if not matched:
-                matched = any(pat.search(m.name) for pat in self._extra)
+        for pat, pat_depth in self._compiled_patterns:
+            cap = pat_depth if self.max_depth is None else min(pat_depth, self.max_depth)
+            arch_matches = [m.name for m in modules if pat.match(m.name) and m.depth <= cap]
+            if arch_matches:
+                matched_names.update(arch_matches)
+                break
 
-            if matched:
-                selected.append(m.name)
+        if self._extra:
+            for m in modules:
+                if self.max_depth is not None and m.depth > self.max_depth:
+                    continue
+                if any(pat.search(m.name) for pat in self._extra):
+                    matched_names.add(m.name)
 
-        if not selected:
-            selected = [m.name for m in modules if m.depth == 1]
+        if matched_names:
+            selected: list[str] = []
+            seen: set[str] = set()
+            for m in modules:
+                if m.name in matched_names and m.name not in seen:
+                    seen.add(m.name)
+                    selected.append(m.name)
+            return selected
 
-        return selected
+        if self.max_depth is None:
+            return [m.name for m in modules if m.depth == 1]
+        return [m.name for m in modules if 1 <= m.depth <= self.max_depth]
 
 
 class AllLeafSelector(ModuleSelector):

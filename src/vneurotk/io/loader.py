@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -13,17 +14,21 @@ import pandas as pd
 from loguru import logger
 
 from vneurotk.core.recording import BaseData
-from vneurotk.core.stimulus import _norm_key
+from vneurotk.core.stimulus import _norm_key, _scalar_identity
 from vneurotk.io._h5_codec import (
     FileIdentity,
     decode_text,
     file_identity,
+    open_file_identity,
     read_scalar_sequence,
     verify_open_file_identity,
 )
 from vneurotk.io._image_codec import _decode_image
-from vneurotk.io.path import BIDSPath, EphysPath, MNEPath, VTKPath
+from vneurotk.io.ephys import EphysPath
+from vneurotk.io.path import BasePath, BIDSPath, MNEPath
 from vneurotk.neuro.trial import _build_vision_info
+
+_MNE_SUFFIXES = frozenset({".fif", ".edf", ".bdf", ".set", ".vhdr", ".cnt"})
 
 _META_DTYPES = frozenset(
     [
@@ -61,46 +66,82 @@ class LazyH5Dict(Mapping):
         self._path = Path(path)
         self._group = group
         self._identity = file_identity(self._path) if identity is None else identity
-        self._index: dict[Any, str] | None = None  # native_key → ds_key
+        self._index: dict[tuple[str, Any], tuple[Any, str]] | None = None  # identity → (native_key, ds_key)
+        self._open_file: h5py.File | None = None
+        self._open_count = 0
 
     def _verify_identity(self, f: h5py.File) -> None:
         verify_open_file_identity(f, self._identity, self._path)
+
+    def _refresh_identity(self, identity: FileIdentity) -> None:
+        """Update cached file identity after an in-place atomic save."""
+        if self._open_file is not None:
+            raise RuntimeError(f"Cannot refresh identity while LazyH5Dict for {self._path} is open.")
+        self._identity = identity
+        self._index = None
+
+    @contextlib.contextmanager
+    def open(self):
+        """Open the backing HDF5 file once across multiple reads (re-entrant)."""
+        if self._open_file is None:
+            f = h5py.File(self._path, "r")
+            try:
+                self._verify_identity(f)
+            except BaseException:
+                f.close()
+                raise
+            self._open_file = f
+        self._open_count += 1
+        try:
+            yield self
+        finally:
+            self._open_count -= 1
+            if self._open_count == 0 and self._open_file is not None:
+                self._open_file.close()
+                self._open_file = None
 
     # ------------------------------------------------------------------
     # Index build (reads only attrs, not image data)
     # ------------------------------------------------------------------
 
+    def _read_index_from_file(self, f: h5py.File) -> dict[tuple[str, Any], tuple[Any, str]]:
+        idx: dict[tuple[str, Any], tuple[Any, str]] = {}
+        grp = f[self._group]
+        if decode_text(grp.attrs.get("encoding", "legacy")) == "ordered_entries_v1":
+            for raw_entry_name in sorted(grp, key=int):
+                entry_name = str(raw_entry_name)
+                entry = grp[entry_name]
+                native = read_scalar_sequence(entry, "id")[0]
+                key_id = _scalar_identity(native)
+                if key_id in idx:
+                    raise ValueError(f"Duplicate stimulus ID {native!r} in {self._path}.")
+                idx[key_id] = (native, entry_name)
+        else:
+            for ds_key in grp:
+                key_type = decode_text(grp[ds_key].attrs.get("key_type", "str"))
+                native: Any = ds_key
+                if key_type == "int":
+                    try:
+                        native = int(ds_key)
+                    except ValueError:
+                        pass
+                elif key_type == "float":
+                    try:
+                        native = float(ds_key)
+                    except ValueError:
+                        pass
+                idx[_scalar_identity(native)] = (native, ds_key)
+        return idx
+
     def _build_index(self) -> None:
         if self._index is not None:
             return
-        idx: dict[Any, str] = {}
+        if self._open_file is not None:
+            self._index = self._read_index_from_file(self._open_file)
+            return
         with h5py.File(self._path, "r") as f:
             self._verify_identity(f)
-            grp = f[self._group]
-            if decode_text(grp.attrs.get("encoding", "legacy")) == "ordered_entries_v1":
-                for raw_entry_name in sorted(grp, key=int):
-                    entry_name = str(raw_entry_name)
-                    entry = grp[entry_name]
-                    native = read_scalar_sequence(entry, "id")[0]
-                    if native in idx:
-                        raise ValueError(f"Duplicate stimulus ID {native!r} in {self._path}.")
-                    idx[native] = entry_name
-            else:
-                for ds_key in grp:
-                    key_type = decode_text(grp[ds_key].attrs.get("key_type", "str"))
-                    native: Any = ds_key
-                    if key_type == "int":
-                        try:
-                            native = int(ds_key)
-                        except ValueError:
-                            pass
-                    elif key_type == "float":
-                        try:
-                            native = float(ds_key)
-                        except ValueError:
-                            pass
-                    idx[native] = ds_key
-        self._index = idx
+            self._index = self._read_index_from_file(f)
 
     # ------------------------------------------------------------------
     # Mapping interface
@@ -108,13 +149,56 @@ class LazyH5Dict(Mapping):
 
     def __getitem__(self, key: Any) -> np.ndarray:
         self._build_index()
-        native = _norm_key(key)
-        ds_key = self._index[native]  # ty: ignore[not-subscriptable]
+        assert self._index is not None
+        key_id = _scalar_identity(_norm_key(key))
+        if key_id not in self._index:
+            raise KeyError(key)
+        _, ds_key = self._index[key_id]
+        if self._open_file is not None:
+            item = self._open_file[self._group][ds_key]
+            ds = item["image"] if isinstance(item, h5py.Group) else item
+            return self._decode_item(ds, base_path=self._path.parent)
         with h5py.File(self._path, "r") as f:
             self._verify_identity(f)
             item = f[self._group][ds_key]
             ds = item["image"] if isinstance(item, h5py.Group) else item
             return self._decode_item(ds, base_path=self._path.parent)
+
+    def get_many(self, keys: Iterable[Any]) -> dict[Any, np.ndarray]:
+        """Fetch multiple images using a single HDF5 file handle."""
+        with self.open():
+            return {key: self[key] for key in keys}
+
+    def _read_raw_item(self, key: Any) -> tuple[Any, str]:
+        """Return raw ``(data, kind)`` for *key* without decoding compressed image bytes."""
+        self._build_index()
+        assert self._index is not None
+        key_id = _scalar_identity(_norm_key(key))
+        if key_id not in self._index:
+            raise KeyError(key)
+        _, ds_key = self._index[key_id]
+
+        def _extract(f: h5py.File) -> tuple[Any, str]:
+            item = f[self._group][ds_key]
+            ds = item["image"] if isinstance(item, h5py.Group) else item
+            kind = decode_text(ds.attrs.get("kind", "array"))
+            if kind == "image_bytes":
+                return ds[()], "image_bytes"
+            if kind == "array":
+                return ds[:], "array"
+            if kind == "path":
+                raw = ds[()]
+                path = Path(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
+                if not path.is_absolute():
+                    path = self._path.parent / path
+                return str(path), "path"
+            return _decode_image(ds[()], kind), "array"
+
+        if self._open_file is not None:
+            return _extract(self._open_file)
+        with h5py.File(self._path, "r") as f:
+            self._verify_identity(f)
+            return _extract(f)
 
     @staticmethod
     def _decode_item(ds: Any, base_path: Path | None = None) -> np.ndarray:
@@ -141,19 +225,23 @@ class LazyH5Dict(Mapping):
 
     def __contains__(self, key: object) -> bool:
         self._build_index()
-        return _norm_key(key) in self._index  # ty: ignore[unsupported-operator]
+        assert self._index is not None
+        return _scalar_identity(_norm_key(key)) in self._index
 
     def __len__(self) -> int:
         self._build_index()
-        return len(self._index)  # ty: ignore[invalid-argument-type]
+        assert self._index is not None
+        return len(self._index)
 
     def __iter__(self):
         self._build_index()
-        return iter(self._index)  # ty: ignore[no-matching-overload]
+        assert self._index is not None
+        return (native for native, _ in self._index.values())
 
     def __repr__(self) -> str:
         self._build_index()
-        return f"LazyH5Dict(n={len(self._index)}, path={self._path.name!r})"  # ty: ignore[invalid-argument-type]
+        assert self._index is not None
+        return f"LazyH5Dict(n={len(self._index)}, path={self._path.name!r})"
 
 
 _MISSING: object = object()
@@ -205,6 +293,8 @@ def _coo_to_dense(
     original_shape: tuple,
     stored_dtype: str,
     level: str,
+    *,
+    identity: FileIdentity | None = None,
 ) -> np.ndarray:
     """Load a COO-sparse raster from HDF5 and convert to a dense array.
 
@@ -218,6 +308,8 @@ def _coo_to_dense(
         NumPy dtype string stored in ``dtype`` attr.
     level : str
         ``"unit"`` → transpose ``(1, 2, 0)``; ``"channel"`` → ``(0, 2, 1)``.
+    identity : FileIdentity or None
+        Captured device/inode identity to verify against the opened handle.
 
     Returns
     -------
@@ -226,8 +318,10 @@ def _coo_to_dense(
     """
     from scipy.sparse import coo_matrix
 
+    expected = file_identity(fpath) if identity is None else identity
     logger.info("Loading COO sparse data from {}", fpath)
     with h5py.File(fpath, "r") as f:
+        verify_open_file_identity(f, expected, fpath)
         row = f["row"][:]
         col = f["col"][:]
         data = f["data"][:]
@@ -242,14 +336,14 @@ def _coo_to_dense(
 
 
 def read(
-    path: VTKPath | EphysPath | MNEPath | BIDSPath | Path | str,
+    path: BasePath | Path | str,
     pre_load: bool = False,
 ) -> BaseData:
     """Read data from various sources into BaseData.
 
     Parameters
     ----------
-    path : VTKPath, EphysPath, MNEPath, BIDSPath, Path, or str
+    path : BasePath, Path, or str
         Data source.  Plain ``Path`` / ``str`` is treated as a direct
         file path (e.g. an ``.h5`` file saved by
         :meth:`~vneurotk.core.recording.BaseData.save`).
@@ -281,10 +375,15 @@ def read(
         fpath = Path(path)
         if not fpath.exists():
             raise FileNotFoundError(f"File not found: {fpath}")
+        if fpath.suffix.lower() in _MNE_SUFFIXES:
+            raise ValueError(
+                f"Cannot read MNE file {fpath} directly with read(path); "
+                "use MNEPath(...) or BaseData.from_mne(...) instead."
+            )
         bd = _load_from_h5(fpath)
         return bd.load() if pre_load else bd
 
-    if isinstance(path, VTKPath):
+    if isinstance(path, BasePath):
         return path.load(pre_load=pre_load)
 
     raise ValueError(f"Unknown path type: {type(path)}")
@@ -402,6 +501,7 @@ def _load_ephys_raster(path: EphysPath, level: str) -> BaseData:
         raise FileNotFoundError(f"Raster file not found: {raster_fpath}")
 
     with h5py.File(raster_fpath, "r") as f:
+        raster_identity = open_file_identity(f)
         original_shape = tuple(int(x) for x in f.attrs["original_shape"])
         stored_dtype = str(f.attrs["dtype"])
         meta = dict(f["metadata"].attrs)
@@ -416,26 +516,24 @@ def _load_ephys_raster(path: EphysPath, level: str) -> BaseData:
     n_trials, n_timebins, n_chan = target_shape
 
     record_df = _load_ephys_record(path, record_dtype)
+    if len(record_df) != n_trials:
+        raise ValueError(
+            f"Record file length ({len(record_df)}) does not match raster trial count ({n_trials}) for {raster_fpath}."
+        )
     _, ch_names = _load_ephys_prop(path, prop_dtype)
 
     visual_ids = record_df["stim_index"].values
-    pre_onset = int(meta.get("pre_onset", meta.get("pre_stim_ms", 50)))
+    sfreq_raw = float(meta.get("sampling_rate", 1000))
+    if "pre_onset" in meta:
+        pre_onset = int(meta["pre_onset"])
+    elif "pre_stim_ms" in meta:
+        pre_onset = int(round(float(meta["pre_stim_ms"]) * sfreq_raw / 1000.0))
+    else:
+        pre_onset = int(round(50.0 * sfreq_raw / 1000.0))
     post_onset = n_timebins - pre_onset
-    sfreq = int(meta.get("sampling_rate", 1000))
+    sfreq: int | float = int(sfreq_raw) if sfreq_raw.is_integer() else sfreq_raw
 
     unique_ids = np.unique(visual_ids)
-    is_str_ids = unique_ids.dtype.kind in ("U", "S", "O")
-    if is_str_ids:
-        visual = np.empty((n_trials, n_timebins), dtype=object)
-        visual[:] = np.nan
-    else:
-        visual = np.full((n_trials, n_timebins), np.nan)
-    for i, sid in enumerate(visual_ids):
-        visual[i, pre_onset] = sid
-
-    trial = np.empty((n_trials, n_timebins))
-    for i in range(n_trials):
-        trial[i, :] = i
 
     neuro_info = {
         "sfreq": sfreq,
@@ -448,9 +546,8 @@ def _load_ephys_raster(path: EphysPath, level: str) -> BaseData:
 
     bd = BaseData.for_epochs(
         neuro_info=neuro_info,
-        stim_labels=visual,
+        trial_stim_ids=visual_ids,
         vision_info=_build_vision_info(unique_ids),
-        trial=trial,
         trial_info={
             "baseline": [-pre_onset, 0],
             "trial_window": [-pre_onset, post_onset],
@@ -460,7 +557,11 @@ def _load_ephys_raster(path: EphysPath, level: str) -> BaseData:
         vision_onsets=np.full(n_trials, pre_onset, dtype=int),
         trial_meta=record_df,
     )
-    bd.set_neuro_loader(LazyNeuroLoader(lambda: _coo_to_dense(raster_fpath, original_shape, stored_dtype, level)))
+    bd.set_neuro_loader(
+        LazyNeuroLoader(
+            lambda: _coo_to_dense(raster_fpath, original_shape, stored_dtype, level, identity=raster_identity)
+        )
+    )
 
     logger.info(
         "Loaded ephys {} (lazy): {} trials, {} timebins, {} channels",
@@ -584,7 +685,7 @@ def _load_from_mne(path: MNEPath) -> BaseData:
     try:
         import mne  # type: ignore
     except ImportError as e:
-        raise ImportError("mne is required for loading MNE data") from e
+        raise ImportError("mne is required for loading MNE data. Install with: pip install 'vneurotk[mne]'") from e
 
     fpath = path.fpath
     if not fpath.exists():
@@ -609,7 +710,9 @@ def _load_from_bids(path: BIDSPath) -> BaseData:
     try:
         from mne_bids import read_raw_bids  # type: ignore
     except ImportError as e:
-        raise ImportError("mne_bids is required for loading BIDS data") from e
+        raise ImportError(
+            "mne_bids is required for loading BIDS data. Install with: pip install 'vneurotk[mne]'"
+        ) from e
 
     if path.bids_path is None:
         raise ValueError("BIDSPath not properly initialized")

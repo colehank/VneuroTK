@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -11,6 +12,7 @@ import numpy as np
 from loguru import logger
 from tqdm.auto import tqdm
 
+from vneurotk.vision.image_source import ImageSource
 from vneurotk.vision.meta import ExtractionProvenance
 from vneurotk.vision.model.backend.base import BaseBackend
 from vneurotk.vision.model.selector import BlockLevelSelector, CustomSelector, ModuleSelector
@@ -28,6 +30,16 @@ _BACKEND_REGISTRY: dict[str, str | type[BaseBackend]] = {
     "transformers": "vneurotk.vision.model.backend.transformers_backend:TransformersBackend",
     "thingsvision": "vneurotk.vision.model.backend.thingsvision_backend:ThingsVisionBackend",
 }
+
+
+def _tensor_to_numpy(act: Any, output_dtype: str | np.dtype | None = None) -> np.ndarray:
+    """Convert a detached CPU tensor to a NumPy array, casting bfloat16 first."""
+    if hasattr(act, "dtype") and str(act.dtype) == "torch.bfloat16":
+        act = act.float()
+    arr = act.numpy()
+    if output_dtype is not None:
+        arr = arr.astype(output_dtype, copy=False)
+    return arr
 
 
 class VisionModel:
@@ -62,10 +74,11 @@ class VisionModel:
         selector: ModuleSelector | None = None,
         device: str = "cpu",
         pretrained: bool = True,
+        **backend_kwargs: Any,
     ) -> None:
         self._selector = selector or BlockLevelSelector()
 
-        self._backend = self._build_backend(backend, device)
+        self._backend = self._build_backend(backend, device, **backend_kwargs)
         self._backend.load(model_id, pretrained=pretrained)
 
         self._bind_selector()
@@ -145,34 +158,51 @@ class VisionModel:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _normalize_images(image: Any) -> dict:
-        """Normalise any supported input type to a ``{stim_id: image}`` dict.
+    def _is_image_source(image: Any) -> bool:
+        """Return True for Mapping / StimulusSet / custom ImageSource, False for single images."""
+        from vneurotk.core.stimulus import StimulusSet
+
+        if isinstance(image, (Mapping, StimulusSet)):
+            return True
+        if isinstance(image, (str, bytes, bytearray, np.ndarray, list, tuple)):
+            return False
+        if hasattr(image, "detach") or hasattr(image, "convert"):
+            return False
+        return isinstance(image, ImageSource) and (
+            callable(getattr(image, "keys", None))
+            or hasattr(image, "unique_ids")
+            or callable(getattr(image, "items", None))
+        )
+
+    @staticmethod
+    def _normalize_images(image: Any) -> Mapping[Any, Any] | ImageSource:
+        """Normalise any supported input type to a mapping or ``ImageSource``.
 
         Parameters
         ----------
-        image : dict or single image
-            ``dict`` → returned as-is.
-            Single image (PIL, ndarray, str, Path) → ``{0: image}``.
+        image : Mapping, ImageSource, or single image
+            ``Mapping`` / ``ImageSource`` → returned as-is.
+            Single image (PIL, ndarray, str, Path, Tensor) → ``{0: image}``.
 
         Returns
         -------
-        dict
+        Mapping or ImageSource
 
         Raises
         ------
         TypeError
-            If *image* is a ``list``.  Use ``{0: img0, 1: img1, …}`` or any
-            mapping with meaningful stim IDs instead — a list would silently
-            assign integer stim IDs that won't align with
+            If *image* is a ``list`` or ``tuple``.  Use ``{0: img0, 1: img1, …}``
+            or any mapping with meaningful stim IDs instead — a sequence would
+            silently assign integer stim IDs that won't align with
             ``BaseData.trial_stim_ids``.
         """
-        if isinstance(image, list):
+        if isinstance(image, (list, tuple)):
             raise TypeError(
-                "batch input requires a dict mapping stim_id → image; "
-                "got a list.  Use {0: img0, 1: img1, …} for integer stim IDs, "
+                "batch input requires a dict mapping stim_id → image (or Mapping / ImageSource); "
+                f"got a {type(image).__name__}.  Use {{0: img0, 1: img1, …}} for integer stim IDs, "
                 "or {name: img, …} for named stimuli."
             )
-        if isinstance(image, dict):
+        if VisionModel._is_image_source(image):
             return image
         return {0: image}
 
@@ -183,17 +213,20 @@ class VisionModel:
         show_progress: bool = True,
         *,
         stimulus_content_hash: str | None = None,
+        hook_transform: Callable[[str, Any], Any] | None = None,
+        output_dtype: str | np.dtype | None = None,
     ) -> VisualRepresentations:
         """Extract DNN activations for one image or a collection of stimuli.
 
         Parameters
         ----------
-        image : PIL.Image.Image or np.ndarray or str or Path or dict
+        image : PIL.Image.Image, np.ndarray, str, Path, Mapping, or ImageSource
             Single image → ``n_sample=1``, ``stim_id=0``.
-            ``dict`` mapping stim_ids to images → ``n_sample=len(dict)``.
+            ``Mapping`` or ``ImageSource`` mapping stim_ids to images →
+            ``n_sample=len(image)``.
             String / ``pathlib.Path`` values are opened automatically.
-            ``list`` is **not** accepted — use a ``dict`` with explicit
-            stim IDs to preserve alignment with ``BaseData.trial_stim_ids``.
+            ``list`` and ``tuple`` are **not** accepted — use a mapping with
+            explicit stim IDs to preserve alignment with ``BaseData.trial_stim_ids``.
         batch_size : int
             Number of images per GPU forward pass.  Default 32.
             Ignored for single-image input.
@@ -203,6 +236,11 @@ class VisionModel:
         stimulus_content_hash : str or None
             Optional caller-computed digest of the ordered stimulus content.
             VneuroTK does not read or hash images implicitly.
+        hook_transform : callable or None
+            Optional ``(layer_name, activation) -> transformed`` callable applied
+            in the forward hook before CPU transfer.
+        output_dtype : str or np.dtype or None
+            Optional NumPy dtype to cast extracted activations to.
 
         Returns
         -------
@@ -212,13 +250,15 @@ class VisionModel:
             raise ValueError(f"batch_size must be positive, got {batch_size}")
 
         images = self._normalize_images(image)
-        is_single = not isinstance(image, dict)
+        is_single = not self._is_image_source(image)
         return self.extract_for_modules(
             images,
             self._module_names,
             batch_size=1 if is_single else batch_size,
             show_progress=False if is_single else show_progress,
             stimulus_content_hash=stimulus_content_hash,
+            hook_transform=hook_transform,
+            output_dtype=output_dtype,
         )
 
     # ------------------------------------------------------------------
@@ -371,12 +411,14 @@ class VisionModel:
 
     def extract_for_modules(
         self,
-        images: dict,
+        images: Mapping[Any, Any] | ImageSource,
         module_names: list[str],
         batch_size: int,
         show_progress: bool = True,
         *,
         stimulus_content_hash: str | None = None,
+        hook_transform: Callable[[str, Any], Any] | None = None,
+        output_dtype: str | np.dtype | None = None,
     ) -> VisualRepresentations:
         """Extract activations for a subset of modules without altering state.
 
@@ -385,8 +427,8 @@ class VisionModel:
 
         Parameters
         ----------
-        images : dict
-            ``{stim_id: image}`` mapping.
+        images : Mapping or ImageSource
+            ``{stim_id: image}`` mapping or lazy ``ImageSource``.
         module_names : list[str]
             Subset of module names to extract.
         batch_size : int
@@ -395,11 +437,19 @@ class VisionModel:
             Show tqdm progress bar.
         stimulus_content_hash : str or None
             Optional caller-computed stimulus content digest.
+        hook_transform : callable or None
+            Optional ``(layer_name, activation) -> transformed`` callable applied
+            in the forward hook before CPU transfer.
+        output_dtype : str or np.dtype or None
+            Optional NumPy dtype to cast extracted activations to.
 
         Returns
         -------
         VisualRepresentations
         """
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
+
         provenance = replace(self._provenance, stimulus_content_hash=stimulus_content_hash)
         with self._hooked_for(module_names):
             return self._extract_batch(
@@ -407,6 +457,8 @@ class VisionModel:
                 batch_size=batch_size,
                 show_progress=show_progress,
                 provenance=provenance,
+                hook_transform=hook_transform,
+                output_dtype=output_dtype,
             )
 
     @contextlib.contextmanager
@@ -458,19 +510,95 @@ class VisionModel:
             for layer, arr in features.items()
         ]
 
+    @staticmethod
+    def _extract_stim_ids(images: Any) -> list[Any]:
+        """Return ordered stimulus IDs from a Mapping or ImageSource."""
+        if isinstance(images, Mapping):
+            return list(images.keys())
+        if hasattr(images, "keys") and callable(images.keys):
+            return list(images.keys())
+        if hasattr(images, "unique_ids"):
+            return list(images.unique_ids)
+        return list(images)
+
+    @staticmethod
+    def _open_context(images: Any) -> contextlib.AbstractContextManager[Any]:
+        """Enter ``.open()`` on an underlying lazy HDF5 source when available."""
+        from pathlib import Path
+
+        candidate = images
+        seen: set[int] = set()
+        while candidate is not None and id(candidate) not in seen:
+            seen.add(id(candidate))
+            open_fn = getattr(candidate, "open", None)
+            if not isinstance(candidate, Path) and callable(open_fn):
+                return open_fn()
+            if hasattr(candidate, "source"):
+                candidate = candidate.source
+            elif hasattr(candidate, "stimuli"):
+                candidate = candidate.stimuli
+            else:
+                break
+        return contextlib.nullcontext()
+
+    @staticmethod
+    def _resolve_one_image(img: Any) -> Any:
+        """Open a string/Path image inside a context manager; pass other objects through."""
+        from pathlib import Path
+
+        from PIL import Image as PILImage
+
+        if isinstance(img, (str, Path)):
+            with PILImage.open(img) as opened:
+                return opened.convert("RGB")
+        return img
+
     def _extract_batch(
         self,
-        images: dict,
+        images: Any,
         batch_size: int,
         show_progress: bool = False,
         provenance: ExtractionProvenance | None = None,
+        *,
+        hook_transform: Callable[[str, Any], Any] | None = None,
+        output_dtype: str | np.dtype | None = None,
     ) -> VisualRepresentations:
-        stim_ids, loaded = self._prepare_images(images)
-        features = self._run_batches(loaded, batch_size, show_progress)
-        vr_list = self._build_vr_list(stim_ids, features, provenance=provenance)
+        stim_ids = self._extract_stim_ids(images)
+        n_total = len(stim_ids)
+        if n_total == 0:
+            logger.info("Extracted | n=0 | batch_size={} | modules=0", batch_size)
+            return VisualRepresentations([])
+
+        n_chunks = (n_total + batch_size - 1) // batch_size
+        iterator = tqdm(
+            range(0, n_total, batch_size),
+            total=n_chunks,
+            desc="VisionModel",
+            unit="batch",
+            disable=not show_progress or n_chunks <= 1,
+        )
+        out: dict[str, np.ndarray] = {}
+        with self._open_context(images):
+            for start in iterator:
+                batch_ids = stim_ids[start : start + batch_size]
+                chunk = [self._resolve_one_image(images[sid]) for sid in batch_ids]
+                if hook_transform is None and output_dtype is None:
+                    chunk_feats = self._forward_chunk(chunk)
+                else:
+                    chunk_feats = self._forward_chunk(
+                        chunk,
+                        hook_transform=hook_transform,
+                        output_dtype=output_dtype,
+                    )
+                for layer, arr in chunk_feats.items():
+                    if layer not in out:
+                        out[layer] = np.empty((n_total, *arr.shape[1:]), dtype=arr.dtype)
+                    out[layer][start : start + len(arr)] = arr
+
+        vr_list = self._build_vr_list(stim_ids, out, provenance=provenance)
         logger.info(
             "Extracted | n={} | batch_size={} | modules={}",
-            len(stim_ids),
+            n_total,
             batch_size,
             len(vr_list),
         )
@@ -481,8 +609,11 @@ class VisionModel:
         loaded: list,
         batch_size: int,
         show_progress: bool = False,
+        *,
+        hook_transform: Callable[[str, Any], Any] | None = None,
+        output_dtype: str | np.dtype | None = None,
     ) -> dict[str, np.ndarray]:
-        """Run batched forward passes and concatenate activations per layer.
+        """Run batched forward passes into pre-allocated activation arrays.
 
         Parameters
         ----------
@@ -496,12 +627,15 @@ class VisionModel:
         Returns
         -------
         dict[str, np.ndarray]
-            Layer name → concatenated activation array of shape ``(n_images, ...)``.
+            Layer name → activation array of shape ``(n_images, ...)``.
         """
-        all_features: dict[str, list[np.ndarray]] = {}
-        n_chunks = (len(loaded) + batch_size - 1) // batch_size
+        n_total = len(loaded)
+        if n_total == 0:
+            return {}
+        out: dict[str, np.ndarray] = {}
+        n_chunks = (n_total + batch_size - 1) // batch_size
         iterator = tqdm(
-            range(0, len(loaded), batch_size),
+            range(0, n_total, batch_size),
             total=n_chunks,
             desc="VisionModel",
             unit="batch",
@@ -509,13 +643,22 @@ class VisionModel:
         )
         for start in iterator:
             chunk = loaded[start : start + batch_size]
-            chunk_feats = self._forward_chunk(chunk)
+            if hook_transform is None and output_dtype is None:
+                chunk_feats = self._forward_chunk(chunk)
+            else:
+                chunk_feats = self._forward_chunk(
+                    chunk,
+                    hook_transform=hook_transform,
+                    output_dtype=output_dtype,
+                )
             for layer, arr in chunk_feats.items():
-                all_features.setdefault(layer, []).append(arr)
-        return {layer: np.concatenate(arrs, axis=0) for layer, arrs in all_features.items()}
+                if layer not in out:
+                    out[layer] = np.empty((n_total, *arr.shape[1:]), dtype=arr.dtype)
+                out[layer][start : start + len(arr)] = arr
+        return out
 
     @staticmethod
-    def _prepare_images(images: dict) -> tuple[list[Any], list[Any]]:
+    def _prepare_images(images: Mapping[Any, Any] | ImageSource) -> tuple[list[Any], list[Any]]:
         """Resolve image sources and return (stim_ids, loaded_images).
 
         Handles string and Path entries by opening them with PIL.
@@ -523,7 +666,7 @@ class VisionModel:
 
         Parameters
         ----------
-        images : dict
+        images : Mapping or ImageSource
             ``{stim_id: image_or_path}`` mapping.
 
         Returns
@@ -531,26 +674,27 @@ class VisionModel:
         tuple[list, list]
             ``(stim_ids, loaded_images)`` in the same order as *images*.
         """
-        from pathlib import Path
-
-        from PIL import Image as PILImage
-
-        stim_ids = list(images.keys())
-        loaded: list[Any] = []
-        for sid in stim_ids:
-            img = images[sid]
-            if isinstance(img, (str, Path)):
-                img = PILImage.open(img).convert("RGB")
-            loaded.append(img)
+        stim_ids = VisionModel._extract_stim_ids(images)
+        loaded = [VisionModel._resolve_one_image(images[sid]) for sid in stim_ids]
         return stim_ids, loaded
 
-    def _forward_chunk(self, images: list[Any]) -> dict[str, np.ndarray]:
+    def _forward_chunk(
+        self,
+        images: list[Any],
+        *,
+        hook_transform: Callable[[str, Any], Any] | None = None,
+        output_dtype: str | np.dtype | None = None,
+    ) -> dict[str, np.ndarray]:
         """Run one forward pass and return batched activations per layer.
 
         Parameters
         ----------
         images : list
             Batch of images (PIL / ndarray / str / Path).
+        hook_transform : callable or None
+            Optional ``(layer_name, activation) -> transformed`` callable.
+        output_dtype : str or np.dtype or None
+            Optional NumPy dtype to cast activations to.
 
         Returns
         -------
@@ -558,10 +702,15 @@ class VisionModel:
             Layer name → array of shape ``(B, ...)``.
         """
         inputs = self._backend.preprocess(images)
-        with self._backend.collecting() as collect:
+        collecting_cm = (
+            self._backend.collecting(hook_transform=hook_transform)
+            if hook_transform is not None
+            else self._backend.collecting()
+        )
+        with collecting_cm as collect:
             self._backend.forward(inputs)
             activations = collect()
-        return {name: act.numpy() for name, act in activations.items()}
+        return {name: _tensor_to_numpy(act, output_dtype=output_dtype) for name, act in activations.items()}
 
     @classmethod
     def register_backend(cls, name: str, backend_cls: type[BaseBackend]) -> None:
@@ -578,7 +727,7 @@ class VisionModel:
         _BACKEND_REGISTRY[name] = backend_cls
 
     @staticmethod
-    def _build_backend(backend: str, device: str) -> BaseBackend:
+    def _build_backend(backend: str, device: str, **backend_kwargs: Any) -> BaseBackend:
         if backend not in _BACKEND_REGISTRY:
             raise ValueError(f"Unknown backend {backend!r}. Available: {sorted(_BACKEND_REGISTRY)}")
         entry = _BACKEND_REGISTRY[backend]
@@ -587,7 +736,7 @@ class VisionModel:
             BackendClass: type[BaseBackend] = getattr(importlib.import_module(module_path), class_name)
         else:
             BackendClass = entry
-        return BackendClass(device=device)
+        return BackendClass(device=device, **backend_kwargs)
 
 
 def print_modules(layers: list, max_depth: int | None = None, console: Any = None) -> None:

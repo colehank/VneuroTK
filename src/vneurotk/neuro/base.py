@@ -6,6 +6,8 @@ views.  Trial structure computation has moved to :mod:`vneurotk.neuro.trial`.
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 from loguru import logger
 
@@ -14,8 +16,7 @@ _STYLE = (
     ".nd-info{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',"
     "Roboto,sans-serif;font-size:13px;max-width:420px}"
     ".nd-info table{width:100%;border-collapse:collapse;margin:4px 0}"
-    ".nd-info th,.nd-info td{padding:3px 10px;border-bottom:1px solid currentColor;"
-    "border-bottom-opacity:0.2}"
+    ".nd-info th,.nd-info td{padding:3px 10px;border-bottom:1px solid rgba(128,128,128,0.25)}"
     ".nd-info th{text-align:left;width:50%;font-weight:500;opacity:0.75}"
     ".nd-info td{text-align:right}"
     ".nd-info tr:last-child th,.nd-info tr:last-child td{border-bottom:none}"
@@ -97,11 +98,26 @@ class NeuroData:
         """Total number of elements."""
         return self._data.size
 
-    def __array__(self, dtype=None) -> np.ndarray:
-        """Support ``np.asarray(neuro_data)``."""
-        if dtype is not None:
-            return self._data.astype(dtype)
-        return self._data
+    def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
+        """Support ``np.asarray(neuro_data)`` (NumPy 1.x and 2.x compatible)."""
+        arr = self._data
+        if copy is False:
+            if dtype is not None and arr.dtype != np.dtype(dtype):
+                raise ValueError(f"Cannot cast array from {arr.dtype} to {np.dtype(dtype)} without copying.")
+            return arr
+        if copy is True:
+            return np.array(arr, dtype=dtype, copy=True)
+        if dtype is not None and arr.dtype != np.dtype(dtype):
+            return arr.astype(dtype)
+        return arr
+
+    def __len__(self) -> int:
+        """Return length of the first axis of the underlying array."""
+        return len(self._data)
+
+    def __getitem__(self, key: Any) -> Any:
+        """Index directly into the underlying data array."""
+        return self._data[key]
 
     # ------------------------------------------------------------------
     # Trial-structured views
@@ -112,24 +128,31 @@ class NeuroData:
         """Trial-epoched view, shape ``(n_trials, n_timepoints, nchan)``.
 
         If the underlying data is already in epochs format it is returned
-        as-is with a warning.
+        as-is (logged at debug level).
 
         Raises
         ------
+        ValueError
+            If ``data_mode == "patterns"``.
         RuntimeError
             If trial structure is not available (call ``BaseData.configure()`` first).
         """
-        if self._trial_starts is None:
+        if self._data_mode == "patterns":
+            raise ValueError("Pattern data has no trial/time structure.")
+        if self._trial_starts is None or self._trial_ends is None:
             raise RuntimeError("No trial structure. Call BaseData.configure() first.")
 
         if self._data_mode == "epochs":
-            logger.warning(
+            logger.debug(
                 "neuro is already in epochs format (shape {}), returning as-is",
                 self._data.shape,
             )
             return self._data
 
-        trials = [self._data[s:e] for s, e in zip(self._trial_starts, self._trial_ends, strict=True)]  # ty: ignore[not-iterable, invalid-argument-type]
+        if len(self._trial_starts) == 0:
+            return np.empty((0, 0, self._data.shape[-1]), dtype=self._data.dtype)
+
+        trials = [self._data[s:e] for s, e in zip(self._trial_starts, self._trial_ends, strict=True)]
         lengths = [trial.shape[0] for trial in trials]
         if len(set(lengths)) > 1:
             raise ValueError(f"Cannot create epochs from trials with unequal lengths; got trial lengths {lengths}.")
@@ -140,18 +163,22 @@ class NeuroData:
         """Concatenated-trials view, shape ``(total_trial_samples, nchan)``.
 
         If the underlying data is already in continuous format it is returned
-        as-is with a warning.
+        as-is (logged at debug level).
 
         Raises
         ------
+        ValueError
+            If ``data_mode == "patterns"``.
         RuntimeError
             If trial structure is not available (call ``BaseData.configure()`` first).
         """
-        if self._trial_starts is None:
+        if self._data_mode == "patterns":
+            raise ValueError("Pattern data has no trial/time structure.")
+        if self._trial_starts is None or self._trial_ends is None:
             raise RuntimeError("No trial structure. Call BaseData.configure() first.")
 
         if self._data_mode == "continuous":
-            logger.warning(
+            logger.debug(
                 "neuro is already in continuous format (shape {}), returning as-is",
                 self._data.shape,
             )
@@ -160,7 +187,10 @@ class NeuroData:
         if self._data_mode == "epochs":
             return self._data.reshape(-1, self._data.shape[-1])
 
-        return np.concatenate([self._data[s:e] for s, e in zip(self._trial_starts, self._trial_ends, strict=True)])  # ty: ignore[not-iterable, invalid-argument-type]
+        if len(self._trial_starts) == 0:
+            return np.empty((0, self._data.shape[-1]), dtype=self._data.dtype)
+
+        return np.concatenate([self._data[s:e] for s, e in zip(self._trial_starts, self._trial_ends, strict=True)])
 
     # ------------------------------------------------------------------
     # Display

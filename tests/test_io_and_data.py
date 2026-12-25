@@ -49,7 +49,8 @@ class TestDependencyContract:
 
     def test_existing_unrelated_extras_remain_available(self):
         extras = self._project()["optional-dependencies"]
-        assert {"mne", "notebook", "cebra"} <= extras.keys()
+        assert {"mne", "notebook"} <= extras.keys()
+        assert "cebra" not in extras
 
     def test_template_cli_entry_point_is_removed(self):
         assert "scripts" not in self._project()
@@ -771,9 +772,9 @@ class TestLoadEphysMeanFr:
             )
 
     def test_mean_fr_neuro_views_raises(self):
-        """neuro.continuous on patterns-mode unconfigured raises RuntimeError."""
+        """neuro.continuous on patterns-mode raises ValueError."""
         bd = vnt.read(self._make_path("MeanFr"))
-        with pytest.raises(RuntimeError, match="configure"):
+        with pytest.raises(ValueError, match="Pattern data has no trial/time structure"):
             _ = bd.neuro.continuous
 
 
@@ -932,7 +933,7 @@ class TestSavePerfFixes:
     # ── Fix 1: sparsity check uses sampling ─────────────────────────────────
 
     def test_sparse_3d_data_uses_coo(self):
-        """3-D epochs-mode array with >50 % zeros is saved as COO format."""
+        """3-D epochs-mode array with >85 % zeros is saved as COO format."""
         neuro = np.zeros((3, 100, 5), dtype=np.float32)
         neuro[0, 10, 0] = 1.0  # tiny fraction non-zero
         bd = BaseData(
@@ -953,7 +954,7 @@ class TestSavePerfFixes:
                 assert str(f.attrs["neuro_format"]) == "coo"
 
     def test_dense_3d_data_uses_dense(self):
-        """3-D epochs-mode array with ≤50 % zeros is saved as dense format."""
+        """3-D epochs-mode array with ≤85 % zeros is saved as dense format."""
         neuro = np.random.randn(3, 100, 5).astype(np.float32)
         bd = BaseData(
             neuro=neuro,
@@ -1518,7 +1519,7 @@ class TestTrialStructure:
         assert ts.trial_info is not None
 
     def test_trial_structure_fields_complete(self):
-        """TrialStructure has all 7 required fields."""
+        """TrialStructure has all 8 required fields."""
         from vneurotk.neuro.trial import TrialStructure
 
         fields = {f.name for f in TrialStructure.__dataclass_fields__.values()}  # type: ignore[attr-defined]
@@ -1530,6 +1531,7 @@ class TestTrialStructure:
             "vision_onsets",
             "vision_info",
             "trial_info",
+            "trial_stim_ids",
         }
         assert expected == fields
 
@@ -2099,7 +2101,7 @@ class TestRestoreVisionData:
         assert bd._vision_data is None
 
     def test_stim_labels_property_matches_private(self):
-        """stim_labels property 与 _stim_labels 指向同一对象。"""
+        """stim_labels property materializes lazily and caches onto _stim_labels."""
         neuro = np.random.randn(600, 4).astype(np.float32)
         bd = BaseData(neuro=neuro, neuro_info={"sfreq": 100.0})
         bd.configure(
@@ -2107,7 +2109,10 @@ class TestRestoreVisionData:
             trial_window=[-10, 40],
             vision_onsets=np.array([50, 150, 250, 350]),
         )
-        assert bd.stim_labels is bd._stim_labels
+        assert bd._stim_labels is None
+        labels = bd.stim_labels
+        assert labels is bd._stim_labels
+        assert labels is not None
 
     def test_stim_labels_none_before_configure(self):
         """stim_labels 在 configure() 调用前为 None。"""
@@ -2328,7 +2333,7 @@ class TestIsSparse:
         assert _is_sparse(arr) is False
 
     def test_exactly_half_zeros_not_sparse(self):
-        """50 % zeros is NOT above the 0.5 threshold — should return False."""
+        """50 % zeros is NOT above the 0.85 threshold — should return False."""
         from vneurotk.io.h5_persistence import _is_sparse
 
         arr = np.zeros((2, 2, 2), dtype=np.float32)
@@ -2337,6 +2342,35 @@ class TestIsSparse:
         arr[0, 1, 0] = 1.0
         arr[0, 1, 1] = 1.0
         assert _is_sparse(arr) is False
+
+    def test_seventy_percent_zeros_not_sparse(self):
+        """70 % zeros is below the 0.85 threshold — should return False."""
+        from vneurotk.io.h5_persistence import _is_sparse
+
+        arr = np.zeros((10, 10, 10), dtype=np.float32)
+        arr.reshape(-1)[:300] = 1.0
+        assert _is_sparse(arr) is False
+
+    def test_ninety_percent_zeros_is_sparse(self):
+        """90 % zeros is above the 0.85 threshold — should return True."""
+        from vneurotk.io.h5_persistence import _is_sparse
+
+        arr = np.zeros((10, 10, 10), dtype=np.float32)
+        arr.reshape(-1)[:100] = 1.0
+        assert _is_sparse(arr) is True
+
+    def test_non_contiguous_transposed_3d_array(self):
+        """Non-contiguous transposed 3-D arrays work cleanly without copying."""
+        from vneurotk.io.h5_persistence import _is_sparse
+
+        sparse_t = np.zeros((5, 20, 10), dtype=np.float32).transpose(2, 1, 0)
+        assert not sparse_t.flags.c_contiguous
+        sparse_t[0, 0, 0] = 1.0
+        assert _is_sparse(sparse_t) is True
+
+        dense_t = np.ones((5, 20, 10), dtype=np.float32).transpose(2, 1, 0)
+        assert not dense_t.flags.c_contiguous
+        assert _is_sparse(dense_t) is False
 
 
 # ===========================================================================

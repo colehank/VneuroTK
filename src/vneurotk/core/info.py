@@ -5,13 +5,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+import numpy as np
+
 _STYLE = (
     "<style scoped>"
     ".vtk-info{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',"
     "Roboto,sans-serif;font-size:13px;max-width:480px}"
     ".vtk-info summary{cursor:pointer;padding:6px 0;font-size:14px}"
     ".vtk-info table{width:100%;border-collapse:collapse;margin:0 0 8px 0}"
-    ".vtk-info th,.vtk-info td{padding:4px 12px;border-bottom:1px solid currentColor;border-bottom-opacity:0.2}"
+    ".vtk-info th,.vtk-info td{padding:4px 12px;border-bottom:1px solid rgba(128,128,128,0.25)}"
     ".vtk-info th{text-align:left;width:50%;font-weight:500;opacity:0.75}"
     ".vtk-info td{text-align:right;width:50%}"
     ".vtk-info tr:last-child th,.vtk-info tr:last-child td{border-bottom:none}"
@@ -67,6 +69,14 @@ class Info:
     def _na(text: str = "Not configured") -> str:
         return f'<span class="vtk-na">{text}</span>'
 
+    @staticmethod
+    def _format_trial_value(val: Any) -> str:
+        if isinstance(val, (list, tuple, np.ndarray)) and len(val) > 6:
+            first = val[0]
+            if isinstance(first, (list, tuple, np.ndarray)):
+                return f"{len(val)} per-trial windows (e.g. {list(first)} .. {list(val[-1])})"
+        return str(val)
+
     # --- public repr ------------------------------------
 
     def _repr_html_(self) -> str:
@@ -106,8 +116,8 @@ class Info:
                     "Trial",
                     self._table(
                         [
-                            ("Baseline", str(t["baseline"])),
-                            ("Trial window", str(t["trial_window"])),
+                            ("Baseline", self._format_trial_value(t["baseline"])),
+                            ("Trial window", self._format_trial_value(t["trial_window"])),
                         ]
                     ),
                 )
@@ -135,12 +145,15 @@ class Info:
             f"data_mode={self._data_mode}",
         ]
         if self._configured and self._visual is not None:
-            lines.append(f"  Vision: n_vision={self._visual['n_stim']}")
+            lines.append(f"  Vision: n_visual={self._visual['n_stim']}")
         else:
             lines.append("  Vision: Not configured")
         if self._configured and self._trial is not None:
             t = self._trial
-            lines.append(f"  Trial: baseline={t['baseline']}, trial_window={t['trial_window']}")
+            lines.append(
+                f"  Trial: baseline={self._format_trial_value(t['baseline'])}, "
+                f"trial_window={self._format_trial_value(t['trial_window'])}"
+            )
         else:
             lines.append("  Trial: Not configured")
         return "\n".join(lines)

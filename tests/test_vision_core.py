@@ -133,6 +133,34 @@ class TestVisualRepresentation:
         assert "VisualRepresentation" in r
         assert "test_model" in r
 
+    def test_array_setter_clears_loader_and_validates_shape(self):
+        called = False
+
+        def loader() -> np.ndarray:
+            nonlocal called
+            called = True
+            return np.zeros((3, 4), dtype=np.float32)
+
+        vr = VisualRepresentation(
+            model="test_model",
+            module_name="lazy",
+            module_type="Linear",
+            stim_ids=[0, 1, 2],
+            array_loader=loader,
+            shape=(3, 4),
+        )
+        new_arr = np.ones((3, 2), dtype=np.float32)
+        vr.array = new_arr
+        assert vr._array_loader is None
+        assert vr.shape == (3, 2)
+        np.testing.assert_array_equal(vr.array, new_arr)
+        assert called is False
+
+        with pytest.raises(ValueError, match="at least one dimension"):
+            vr.array = np.array(1.0)
+        with pytest.raises(ValueError, match="does not match stim_ids length"):
+            vr.array = np.ones((5, 2), dtype=np.float32)
+
 
 # ===========================================================================
 # TestVisualRepresentations (container)
@@ -422,6 +450,69 @@ class TestVisionDataNamed:
         vd = self._make_vision_data()
         np.testing.assert_array_equal(vd["layer_x"], vd.by_module("layer_x"))
 
+    def test_filter_always_returns_visual_representations(self):
+        from vneurotk.vision.data import VisionData
+
+        vd = VisionData(output_order=np.array([1, 0]))
+        vd.add(
+            VisualRepresentations(
+                [
+                    VisualRepresentation(
+                        model="m",
+                        module_name="a",
+                        module_type="Linear",
+                        stim_ids=[0, 1],
+                        array=np.array([[1.0], [2.0]]),
+                    ),
+                    VisualRepresentation(
+                        model="m",
+                        module_name="b",
+                        module_type="Linear",
+                        stim_ids=[0, 1],
+                        array=np.array([[3.0], [4.0]]),
+                    ),
+                ]
+            )
+        )
+        filtered = vd.filter(vd.meta["module_name"] == "a")
+        assert isinstance(filtered, VisualRepresentations)
+        assert len(filtered) == 1
+        assert filtered.stim_ids == (1, 0)
+        np.testing.assert_array_equal(filtered["a"].array, [[2.0], [1.0]])
+
+    def test_get_array_disambiguates_and_returns_read_only_cache(self):
+        from vneurotk.vision.data import VisionData
+
+        vd = VisionData(output_order=np.array([0, 1]))
+        vd.add(
+            VisualRepresentations(
+                [
+                    VisualRepresentation(
+                        model="m1",
+                        module_name="shared",
+                        module_type="Linear",
+                        stim_ids=[0, 1],
+                        array=np.array([[1.0], [2.0]]),
+                    ),
+                    VisualRepresentation(
+                        model="m2",
+                        module_name="shared",
+                        module_type="Linear",
+                        stim_ids=[0, 1],
+                        array=np.array([[10.0], [20.0]]),
+                    ),
+                ]
+            )
+        )
+        with pytest.raises(KeyError, match="disambiguate"):
+            vd.get_array("shared")
+
+        arr_m1 = vd.get_array("shared", model="m1")
+        assert arr_m1.flags.writeable is False
+        np.testing.assert_array_equal(arr_m1, [[1.0], [2.0]])
+        with pytest.raises(ValueError, match="read-only"):
+            arr_m1[0, 0] = 99.0
+
 
 class TestPR6Validation:
     """Focused, torch-independent coverage for PR 6 invariants."""
@@ -431,6 +522,27 @@ class TestPR6Validation:
 
         with pytest.raises(ValueError, match=r"missing 2 unique stimulus ID\(s\): \[2, 3\]"):
             StimulusSet.from_dict(np.array([1, 2, 1, 3]), {1: "image-1"})
+
+    def test_stimulus_set_init_validates_incomplete_dict(self):
+        from vneurotk.core.stimulus import StimulusSet
+
+        with pytest.raises(ValueError, match=r"missing 1 unique stimulus ID\(s\): \[2\]"):
+            StimulusSet(np.array([1, 2]), {1: "image-1"})
+
+    def test_stimulus_set_path_entry_closes_file_handle(self, tmp_path):
+        pytest.importorskip("PIL")
+        from PIL import Image as PILImage
+
+        from vneurotk.core.stimulus import StimulusSet
+
+        img_path = tmp_path / "sample.png"
+        original = np.full((6, 6, 3), 123, dtype=np.uint8)
+        PILImage.fromarray(original).save(img_path, format="PNG")
+
+        ss = StimulusSet(np.array([0]), {0: img_path})
+        img = ss[0]
+        assert getattr(img, "fp", None) is None
+        np.testing.assert_array_equal(np.asarray(img), original)
 
     def test_stimulus_set_from_dict_ignores_extra_keys(self):
         from vneurotk.core.stimulus import StimulusSet
